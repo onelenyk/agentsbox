@@ -76,6 +76,20 @@ def test_fire_creates_task_and_emits(db_path, monkeypatch):
     assert after["run_count"] == 1 and after["last_task_id"] == tid
 
 
+def test_fire_skips_when_runners_are_blocked(db_path, monkeypatch):
+    from core import limits
+    from core.runners import add_runner
+
+    _emit_recorder(monkeypatch)
+    add_runner("omp-test", "omp", runner_type="omp", model="volc/test", is_default=True)
+    limits.cooldown("volc", "401")
+    a = ap.create_autopilot(name="Outage", trigger_type="schedule",
+                            interval_seconds=60, goal_template="run")
+    assert ap.fire(a) is None
+    assert ap.get_autopilot(a["id"])["run_count"] == 0
+    assert store.list_tasks() == []
+
+
 def test_fire_skips_when_previous_still_running(db_path, monkeypatch):
     _emit_recorder(monkeypatch)
     a = ap.create_autopilot(name="Monitor", trigger_type="schedule", interval_seconds=60,

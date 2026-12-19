@@ -129,18 +129,18 @@ def test_runners_new_form_offers_only_launchable_types(db_path):
         assert f'value="{gone}"' not in body
 
 
-def test_runners_add_claude(db_path):
-    """A Claude runner can be added from the page and lands with its own type."""
+def test_runners_add_omp(db_path):
+    """An omp runner can be added from the page and lands with its own type."""
     from core.runners import get_runner_by_name
     init_runners_table()
     client = _make_client()
     r = client.post("/api/runners", data={
-        "name": "claude", "binary": "claude", "type": "claude-cli",
+        "name": "omp-local", "binary": "omp", "type": "omp",
         "model": "", "api_key_env": "", "base_url": "",
     })
     assert r.status_code == 200
-    row = get_runner_by_name("claude")
-    assert row is not None and row["type"] == "claude-cli"
+    row = get_runner_by_name("omp-local")
+    assert row is not None and row["type"] == "omp"
 
 
 def _probe_patches(groups=None, login=None):
@@ -156,7 +156,7 @@ def test_runner_form_body_shows_the_runners_models_and_sign_in(db_path):
     init_runners_table()
     a, b, c = _probe_patches()
     with a, b, c:
-        body = _make_client().get("/api/runners/form-body?type=claude-cli").text
+        body = _make_client().get("/api/runners/form-body?type=omp").text
     assert 'value="opus"' in body and "Claude Opus 5" in body
     assert "Signed in as me@example.com" in body
     assert 'value="login" checked' in body          # a new runner starts on its own sign-in
@@ -165,10 +165,10 @@ def test_runner_form_body_shows_the_runners_models_and_sign_in(db_path):
 def test_runner_edit_form_keeps_an_unlisted_model_as_typed(db_path):
     from core.runners import add_runner
     init_runners_table()
-    row = add_runner("c", "claude", "claude-cli", model="claude-custom-x")
+    row = add_runner("c", "omp", "omp", model="claude-custom-x")
     a, b, c = _probe_patches()
     with a, b, c:
-        body = _make_client().get(f"/api/runners/form-body?type=claude-cli&runner_id={row['id']}").text
+        body = _make_client().get(f"/api/runners/form-body?type=omp&runner_id={row['id']}").text
     assert 'name="model_custom" value="claude-custom-x"' in body
     assert '<input type="radio" name="model" value="" checked>' in body
 
@@ -178,7 +178,7 @@ def test_runner_added_with_a_pasted_key_keeps_it_in_the_keychain(db_path):
     init_runners_table()
     with patch("core.keychain.store") as store:
         r = _make_client().post("/api/runners", data={
-            "name": "go", "binary": "opencode", "type": "opencode", "auth_mode": "key",
+            "name": "go", "binary": "omp", "type": "omp", "auth_mode": "key",
             "api_key": "sk-go-12345678", "model": "opencode-go/qwen3.7-max"})
     assert r.status_code == 200
     row = get_runner_by_name("go")
@@ -197,10 +197,10 @@ def test_key_mode_without_a_key_is_refused(db_path):
 def test_leaving_key_mode_removes_the_stored_key(db_path):
     from core.runners import add_runner, get_runner
     init_runners_table()
-    row = add_runner("k", "claude", "claude-cli", auth_mode="key", api_key_env="ANTHROPIC_API_KEY")
+    row = add_runner("k", "omp", "omp", auth_mode="key", api_key_env="ANTHROPIC_API_KEY")
     with patch("core.keychain.delete") as delete:
         r = _make_client().post(f"/api/runners/{row['id']}/edit", data={
-            "name": "k", "binary": "claude", "type": "claude-cli", "auth_mode": "login",
+            "name": "k", "binary": "omp", "type": "omp", "auth_mode": "login",
             "model": "sonnet", "model_custom": ""})
     assert r.status_code == 200
     after = get_runner(row["id"])
@@ -223,7 +223,7 @@ def test_runners_add_rejects_unlaunchable_type_readably(db_path):
 def test_runners_add_duplicate_name_is_reported(db_path):
     init_runners_table()
     client = _make_client()
-    data = {"name": "dup", "binary": "claude", "type": "claude-cli"}
+    data = {"name": "dup", "binary": "omp", "type": "omp"}
     assert client.post("/api/runners", data=data).status_code == 200
     r = client.post("/api/runners", data=data)
     assert r.status_code == 400
@@ -249,12 +249,12 @@ def test_runners_detect_matches_configured_by_resolved_path(db_path):
     bare name — the panel must not offer to add it again."""
     from core.runners import add_runner
     init_runners_table()
-    add_runner("mine", "/opt/bin/opencode", "opencode")
+    add_runner("mine", "/opt/bin/omp", "omp")
     client = _make_client()
-    detected = [{"name": "opencode", "type": "opencode", "binary": "opencode",
-                 "path": "/opt/bin/opencode"}]
+    detected = [{"name": "omp", "type": "omp", "binary": "omp",
+                 "path": "/opt/bin/omp"}]
     with patch("core.runner_detect.detect", return_value=detected), \
-         patch("core.runner_detect.resolve", side_effect=lambda b: b if b.startswith("/") else "/opt/bin/opencode"):
+         patch("core.runner_detect.resolve", side_effect=lambda b: b if b.startswith("/") else "/opt/bin/omp"):
         body = client.get("/api/runners/detect").text
     assert "configured" in body
     assert "+ Add as runtime" not in body
@@ -263,13 +263,13 @@ def test_runners_detect_matches_configured_by_resolved_path(db_path):
 def test_runners_detect_suggests_free_name_on_collision(db_path):
     from core.runners import add_runner
     init_runners_table()
-    add_runner("claude", "something-else", "opencode")
+    add_runner("my-runner", "something-else", "omp")
     client = _make_client()
-    detected = [{"name": "claude", "type": "claude-cli", "binary": "claude",
-                 "path": "/usr/local/bin/claude"}]
+    detected = [{"name": "my-runner", "type": "omp", "binary": "omp-other",
+                 "path": "/usr/local/bin/omp-other"}]
     with patch("core.runner_detect.detect", return_value=detected):
         body = client.get("/api/runners/detect").text
-    assert "claude-2" in body
+    assert "my-runner-2" in body
 
 
 # ── Tests: GET / (root redirect) ─────────────────────────────────────────
@@ -1239,11 +1239,11 @@ def test_runner_edit_can_clear_optional_fields(db_path):
     be able to remove them. Treating "" as "leave alone" made that impossible."""
     from core.runners import add_runner, get_runner
     init_runners_table()
-    r = add_runner("clearable", "opencode", "opencode",
+    r = add_runner("clearable", "omp", "omp",
                    api_key_env="OPENROUTER_API_KEY", base_url="https://x")
     client = _make_client()
     resp = client.post(f"/api/runners/{r['id']}/edit", data={
-        "name": "clearable", "binary": "opencode", "type": "opencode",
+        "name": "clearable", "binary": "omp", "type": "omp",
         "model": "", "api_key_env": "", "base_url": "",
     })
     assert resp.status_code == 200
@@ -1255,18 +1255,18 @@ def test_runner_edit_can_clear_optional_fields(db_path):
 def test_runner_edit_keeps_required_fields_on_blank(db_path):
     from core.runners import add_runner, get_runner
     init_runners_table()
-    r = add_runner("keepname", "opencode", "opencode")
+    r = add_runner("keepname", "omp", "omp")
     client = _make_client()
     client.post(f"/api/runners/{r['id']}/edit", data={"name": "", "binary": "", "type": ""})
     row = get_runner(r["id"])
-    assert row["name"] == "keepname" and row["binary"] == "opencode"
+    assert row["name"] == "keepname" and row["binary"] == "omp"
 
 
 def test_runner_add_saves_the_timeout_overrides(db_path):
     from core.runners import get_runner_by_name
     init_runners_table()
     r = _make_client().post("/api/runners", data={
-        "name": "timed", "binary": "opencode", "type": "opencode",
+        "name": "timed", "binary": "omp", "type": "omp",
         "idle_timeout": "900", "timeout": "2700",
     })
     assert r.status_code == 200
@@ -1279,7 +1279,7 @@ def test_runner_add_blank_timeouts_are_null(db_path):
     from core.runners import get_runner_by_name
     init_runners_table()
     r = _make_client().post("/api/runners", data={
-        "name": "untimed", "binary": "opencode", "type": "opencode",
+        "name": "untimed", "binary": "omp", "type": "omp",
         "idle_timeout": "", "timeout": "",
     })
     assert r.status_code == 200
@@ -1290,7 +1290,7 @@ def test_runner_add_blank_timeouts_are_null(db_path):
 def test_runner_add_rejects_a_non_integer_timeout(db_path):
     init_runners_table()
     r = _make_client().post("/api/runners", data={
-        "name": "bad", "binary": "opencode", "type": "opencode",
+        "name": "bad", "binary": "omp", "type": "omp",
         "idle_timeout": "ten",
     })
     assert r.status_code == 400
@@ -1301,7 +1301,7 @@ def test_runner_add_rejects_a_non_positive_timeout(db_path):
     init_runners_table()
     for bad in ("0", "-5"):
         r = _make_client().post("/api/runners", data={
-            "name": "bad", "binary": "opencode", "type": "opencode",
+            "name": "bad", "binary": "omp", "type": "omp",
             "timeout": bad,
         })
         assert r.status_code == 400
@@ -1311,12 +1311,12 @@ def test_runner_add_rejects_a_non_positive_timeout(db_path):
 def test_runner_form_body_redisplays_saved_timeouts(db_path):
     from core.runners import add_runner
     init_runners_table()
-    row = add_runner("timed", "opencode", "opencode",
+    row = add_runner("timed", "omp", "omp",
                      idle_timeout=900, timeout=2700)
     a, b, c = _probe_patches()
     with a, b, c:
         body = _make_client().get(
-            f"/api/runners/form-body?type=opencode&runner_id={row['id']}").text
+            f"/api/runners/form-body?type=omp&runner_id={row['id']}").text
     assert 'name="idle_timeout" value="900"' in body
     assert 'name="timeout" value="2700"' in body
     # The type default is named as the blank-state hint, so a reader knows
@@ -1327,9 +1327,9 @@ def test_runner_form_body_redisplays_saved_timeouts(db_path):
 def test_runner_edit_rejects_a_non_integer_timeout(db_path):
     from core.runners import add_runner
     init_runners_table()
-    row = add_runner("timed", "opencode", "opencode")
+    row = add_runner("timed", "omp", "omp")
     r = _make_client().post(f"/api/runners/{row['id']}/edit", data={
-        "name": "timed", "binary": "opencode", "type": "opencode",
+        "name": "timed", "binary": "omp", "type": "omp",
         "model": "", "idle_timeout": "ten",
     })
     assert r.status_code == 400
@@ -1339,10 +1339,10 @@ def test_runner_edit_rejects_a_non_integer_timeout(db_path):
 def test_runner_edit_rejects_a_non_positive_timeout(db_path):
     from core.runners import add_runner
     init_runners_table()
-    row = add_runner("timed", "opencode", "opencode")
+    row = add_runner("timed", "omp", "omp")
     for bad in ("0", "-5"):
         r = _make_client().post(f"/api/runners/{row['id']}/edit", data={
-            "name": "timed", "binary": "opencode", "type": "opencode",
+            "name": "timed", "binary": "omp", "type": "omp",
             "model": "", "timeout": bad,
         })
         assert r.status_code == 400
@@ -1352,10 +1352,10 @@ def test_runner_edit_rejects_a_non_positive_timeout(db_path):
 def test_runner_edit_blank_timeouts_clear_the_override(db_path):
     from core.runners import add_runner, get_runner
     init_runners_table()
-    row = add_runner("timed", "opencode", "opencode",
+    row = add_runner("timed", "omp", "omp",
                      idle_timeout=900, timeout=2700)
     r = _make_client().post(f"/api/runners/{row['id']}/edit", data={
-        "name": "timed", "binary": "opencode", "type": "opencode",
+        "name": "timed", "binary": "omp", "type": "omp",
         "model": "", "idle_timeout": "", "timeout": "",
     })
     assert r.status_code == 200
@@ -1368,8 +1368,8 @@ def test_daemon_page_lists_each_runners_own_limits(db_path):
     reader sizes a long job off what THIS runner will actually enforce."""
     from core.runners import add_runner
     init_runners_table()
-    add_runner("slow-thinker", "opencode", "opencode", idle_timeout=1800)
-    add_runner("claude", "claude", "claude-cli")
+    add_runner("slow-thinker", "omp", "omp", idle_timeout=1800)
+    add_runner("quick", "omp", "omp", idle_timeout=300)
     html = _make_client().get("/runtime").text
     # opencode default idle is now 10 min (600s), claude-cli keeps 5 min.
     assert "30 min in all" in html

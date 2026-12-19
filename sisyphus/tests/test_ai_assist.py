@@ -15,8 +15,8 @@ def test_find_json_variants():
 
 def test_run_prompt_forces_the_runners_model(monkeypatch):
     monkeypatch.setattr("core.runners.get_default_runner",
-                        lambda: {"binary": "opencode", "model": "m", "api_key_env": "", "base_url": ""})
-    monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/opencode")
+                        lambda: {"binary": "omp", "model": "m", "api_key_env": "", "base_url": ""})
+    monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/omp")
     seen = {}
 
     def fake_run(argv, **k):
@@ -25,7 +25,8 @@ def test_run_prompt_forces_the_runners_model(monkeypatch):
 
     monkeypatch.setattr(ai_assist.subprocess, "run", fake_run)
     assert ai_assist.run_prompt("hello") == '{"reply":"ok"}'
-    assert seen["argv"][:5] == ["/abs/opencode", "run", "--pure", "--model", "m"]
+    assert seen["argv"][:3] == ["/abs/omp", "-p", "--no-session"]
+    assert "--model" in seen["argv"] and seen["argv"][seen["argv"].index("--model") + 1] == "m"
 
 
 def test_run_prompt_no_runner(monkeypatch):

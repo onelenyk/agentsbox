@@ -28,8 +28,9 @@ VALID_STATUSES = ("active", "waiting", "paused", "done", "failed")
 #   closed   Sisyphus was closed mid-run — resumes when it opens again.
 #   limits   every runner its agent may use is at a subscription limit —
 #            resumes when a window resets (core.limits).
+#   budget   daily spend cap reached — resumes when the day resets.
 #   stopped  you pressed Stop — resumes when you press Resume (or reply).
-PAUSE_KINDS = ("closed", "limits", "stopped")
+PAUSE_KINDS = ("closed", "limits", "budget", "stopped")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (

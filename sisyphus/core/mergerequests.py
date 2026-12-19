@@ -560,6 +560,8 @@ def record_merge_success(mr: dict, res: dict, prefix: str = "Merged",
     store.post_message(
         mr["task_id"], "system", kind="note",
         text=note)
+    from .orchestrator import emit
+    emit(mr["task_id"], "external")
 
     # Check if this merge is for the daemon's own checkout — if so, drop the
     # cached behind-status so the next render (or self-update loop pass) sees
@@ -608,6 +610,8 @@ def _note_auto_merge_waiting(mr: dict, reason: str) -> None:
         (json.dumps(sorted(keys)), _now(), mr["id"]))
     conn.commit()
     conn.close()
+    from .orchestrator import emit
+    emit(mr["task_id"], "external")
 
 
 def try_auto_merge(mr: dict) -> Optional[str]:

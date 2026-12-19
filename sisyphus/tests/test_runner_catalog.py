@@ -112,17 +112,15 @@ class TestTheChoiceReachesTheWorker:
     def test_a_pasted_key_lands_only_in_its_providers_variable(self):
         runner = {"id": "runner-1", "auth_mode": "key", "api_key_env": "OPENCODE_API_KEY"}
         with patch.object(keychain, "read", return_value="sk-go"):
-            env = runner_profiles.build_env("opencode", runner)
-        assert env["OPENCODE_API_KEY"] == "sk-go" and "OPENROUTER_API_KEY" not in env
-        assert env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] == "1"
+            env = runner_profiles.build_env("omp", runner)
+        assert env == {"OPENCODE_API_KEY": "sk-go"}
 
-    def test_own_sign_in_hides_an_inherited_anthropic_key(self):
+    def test_own_sign_in_passes_no_overlay(self):
         runner = {"auth_mode": "login", "api_key_env": ""}
-        assert "ANTHROPIC_API_KEY" in runner_profiles.env_to_drop("claude-cli", runner)
-        assert runner_profiles.build_env("claude-cli", runner) == {}
+        assert runner_profiles.env_to_drop("omp", runner) == ()
+        assert runner_profiles.build_env("omp", runner) == {}
 
     def test_a_row_from_before_the_mode_keeps_its_variable(self, monkeypatch):
         monkeypatch.setenv("MY_KEY", "sk-env")
         runner = {"api_key_env": "MY_KEY"}
-        assert runner_profiles.env_to_drop("claude-cli", runner) == ()
-        assert runner_profiles.build_env("claude-cli", runner)["ANTHROPIC_API_KEY"] == "sk-env"
+        assert runner_profiles.build_env("omp", runner) == {"MY_KEY": "sk-env"}

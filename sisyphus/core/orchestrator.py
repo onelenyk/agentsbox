@@ -29,12 +29,15 @@ logger = logging.getLogger(__name__)
 Action = Literal["spawn_worker", "spawn_task", "ask_human", "answer", "note", "done", "fail", "noop"]
 
 MAX_PASSES = 25              # per-task budget — a runaway task fails loudly
+DEFAULT_MAX_WORKER_RUNS = 12 # stop retry spirals (a task with 13 starts burned $5+)
 MAX_CONSECUTIVE_REPEATS = 3  # thrash circuit breaker
 # The noop of a task parked until a subscription window resets. It repeats
 # verbatim on every resume that finds the window still shut, and that is waiting,
 # not thrash: the breaker failed task-733dc5c6 after six of them.
 LIMIT_WAIT_WHY = "waiting for a subscription window to reset"
 DEFAULT_DAILY_BUDGET_USD = 10.0   # applies when config carries no daily_budget_usd at all
+DEFAULT_TASK_TOKEN_BUDGET = 500_000   # zero-cost providers still need a runaway guard
+DEFAULT_DAILY_TOKEN_BUDGET = 2_000_000
 
 
 class Subtask(BaseModel):
@@ -184,14 +187,11 @@ async def dispatch_forever() -> None:
         try:
             await handle_event(event.task_id, event.type)
             heartbeat.beat("dispatcher", note=f"last: {event.type} · {event.task_id}")
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "orchestrator pass failed for task %s (event=%s)", event.task_id, event.type
             )
-            # Never let an unexpected error leave a task silently stuck 'active'
-            # with nothing to wake it — park it as waiting so it is visible and
-            # a human reply can resume it.
-            _park_on_error(event.task_id)
+            await _fail_on_error(event.task_id, exc)
 
 
 # The orchestrator is itself an Agent (seeded into the agents table). Its
@@ -209,15 +209,12 @@ on a task by choosing exactly ONE next action per turn. You never do the work \
 yourself, and you never judge whether a worker's output is good enough — delegate \
 that to a reviewer worker instead.
 
-Before the FIRST spawn on a fresh task, judge the goal itself. If a competent \
-implementer would have to make a significant assumption — about scope, behavior, \
-or a tradeoff — call decide_ask_human with 1-3 concrete questions, each carrying \
-a proposed default ("unless you say otherwise, I will do X"), so one short reply \
-unblocks the task. At most one round of questions, at the start only. Ask ONLY \
-where a wrong guess would waste the whole run; smaller assumptions are not \
-questions — pass them to the worker in the instruction so it can name them in \
-its restatement. Write questions to the human in the language the task goal is \
-written in.
+The daemon runs without a human in the loop. If a competent implementer would \
+have to make a significant assumption about scope, behavior, or a tradeoff, \
+call decide_fail with the concrete question and missing information — do not \
+guess and do not ask a human to answer later. Smaller assumptions are not \
+failures; pass them to the worker in the instruction so it can name them in \
+its restatement.
 
 Read the task thread, then CALL exactly one decision tool:
 - decide_spawn_worker(agent, instruction, why) — run a worker agent
@@ -228,7 +225,7 @@ Read the task thread, then CALL exactly one decision tool:
   proposed splits — turn it into subtasks. Children report back as
   "[<status>] child ..." messages; a task whose children are all done is itself
   done (no separate reviewer needed); if any child failed, spawn a fix-child.
-- decide_ask_human(question, why) — pause and ask the human.
+- decide_ask_human(question, why) — fail the task and record the missing decision.
 - decide_answer(text, why) — answer the human in the thread and finish the task.
   For a goal that ASKS something ("how do I…", "why does…", "what happens if…")
   rather than asking for a change. Spawn a worker first if the answer needs
@@ -318,13 +315,10 @@ async def _decide(task: dict, thread_text: str) -> Decision:
     if malformed is not None:
         return Decision(action="fail", reason=f"invalid decision: {malformed}",
                         why="malformed decision from the agent")
-    # Every attempt came back empty (crash/timeout/misbehaviour). Park via
-    # ask_human rather than fail — a human reply re-triggers a fresh pass.
     return Decision(
-        action="ask_human",
-        question=(f"I couldn't produce a next-step decision (the orchestrator "
-                  f"agent returned nothing, {DECIDER_ATTEMPTS} attempts). "
-                  "Check the runtime, then reply to resume."),
+        action="fail",
+        reason=(f"decider produced no decision after {DECIDER_ATTEMPTS} attempts — "
+                "check the runtime/runner before retrying this task"),
         why="decider produced no decision",
     )
 
@@ -344,6 +338,12 @@ def _budget_exceeded(task_id: str) -> Optional[str]:
         c = usage.task_cost(task_id)
         if c >= tb:
             return f"task budget reached: ${c:.4f} spent of a ${tb:.2f} cap."
+    raw = get_config("task_token_budget", DEFAULT_TASK_TOKEN_BUDGET)
+    tcap = float(0 if raw is None else raw)
+    if tcap > 0:
+        n = usage.task_tokens(task_id)
+        if n >= tcap:
+            return f"task token budget reached: {n:,} tokens of a {tcap:,.0f} cap."
     # The daily cap defaults ON for an autonomous system that spends money at
     # night: an absent key means $10/day, and only an explicit 0 in config —
     # a recorded operator decision — switches the check off.
@@ -353,6 +353,12 @@ def _budget_exceeded(task_id: str) -> Optional[str]:
         c = usage.today_cost()
         if c >= db:
             return f"daily budget reached: ${c:.4f} spent today of a ${db:.2f} cap."
+    raw = get_config("daily_token_budget", DEFAULT_DAILY_TOKEN_BUDGET)
+    dcap = float(0 if raw is None else raw)
+    if dcap > 0:
+        n = usage.today_tokens()
+        if n >= dcap:
+            return f"daily token budget reached: {n:,} tokens today of a {dcap:,.0f} cap."
     return None
 
 
@@ -485,33 +491,19 @@ def _recent_no_result_endings(task_id: str, n: int) -> list:
     return out
 
 
-def _pause_for_repeated_no_results(task_id: str, role: Optional[str], streak: int) -> None:
-    """NO_RESULT_PAUSE_AFTER no-result endings on one role: stop re-rolling and
-    park the task with ONE message to the human naming the failures (count,
-    kinds, seq/timestamps) and each failed run's last output (its
-    worker_finished text — the diagnosis carries the last output where one was
-    captured). `waiting`, not a plain pause: only a human reply resumes it, and
-    the reply resets the counter (core.store.reset_no_result)."""
-    task = store.get_task(task_id)
+async def _fail_for_repeated_no_results(task_id: str, role: Optional[str], streak: int) -> None:
+    """Fail rather than re-roll after repeated no-result endings."""
     lines = [
         f"  #{m['seq']} ({_no_result_kind(m['text'])}) {m['created_at']}: {m['text']}"
         for m in _recent_no_result_endings(task_id, streak)
     ]
-    question = (
-        f"The worker role {role or 'on this task'} has ended without reporting a "
-        f"result {streak} times in a row. I am not retrying again — pausing here "
-        f"for you to check before I spend another run.\n\n"
-        f"Failed runs:\n" + ("\n".join(lines) if lines else "(none recorded)") +
-        "\n\nEach failed run's last output is in its message above (and in the "
-        "run logs). Fix the runner (Runners → Smoke test) or the config, then "
-        "reply here to resume."
-    )
-    store.post_message(task_id, "orchestrator", kind="question", text=question)
-    store.set_status(task_id, "waiting",
-                     cause=f"{role or 'a worker'} ended without a result {streak} times in a row")
-    notify.send("task_parked", task_id=task_id,
-                title=store.task_display_title(task) if task else task_id,
-                reason=f"worker {role or '?'} kept ending without a result")
+    text = (
+        f"worker {role or 'this task'} ended without reporting a result "
+        f"{streak} times in a row; stopped instead of spending another run.\n\n"
+        f"Failed runs:\n" + ("\n".join(lines) if lines else "(none recorded)"))
+    store.post_message(task_id, "orchestrator", kind="note", text=text)
+    await _terminate(task_id, "failed",
+                     reason=f"worker {role or '?'} ended without a result {streak} times in a row")
 
 
 def _consecutive_worker_failures(task_id: str) -> int:
@@ -796,22 +788,47 @@ async def _terminate(task_id: str, status: str, reason: str = "") -> None:
         emit(task["parent_id"], "child_finished")
 
 
-def _park_on_error(task_id: str) -> None:
-    """Park an active task as 'waiting' after an unexpected pass error, so it's
-    visible and resumable instead of silently stuck."""
+async def _fail_on_error(task_id: str, exc: Exception = None) -> None:
+    """Fail an active task after an unexpected pass error instead of parking it
+    behind a human reply; the daemon is unattended."""
     task = store.get_task(task_id)
     if not task or task["status"] in ("done", "failed"):
         return
-    store.post_message(task_id, "orchestrator", kind="note",
-                       text="[error] an internal error interrupted this pass — parked for review")
-    store.post_message(task_id, "orchestrator", kind="question",
-                       text="Something went wrong on my side. Reply here to resume, or check the daemon logs.")
-    store.set_status(task_id, "waiting", cause="an internal error interrupted a pass")
-    notify.send("task_parked", task_id=task_id, title=store.task_display_title(task),
-                reason="an internal error interrupted a pass — parked for review")
+    reason = f"internal error interrupted a pass: {exc}" if exc else "internal error interrupted a pass"
+    store.post_message(task_id, "orchestrator", kind="note", text=f"[error] {reason}")
+    await _terminate(task_id, "failed", reason=reason)
 
 
 DecideFn = Callable[[dict, str], Awaitable[Decision]]
+
+
+def _check_failed(task: dict, thread: list) -> Optional[Decision]:
+    """Deterministically handle a failed daemon check: one engineer retry on
+    this head, then fail instead of looping through model/review calls."""
+    from . import mergerequests
+    mr = mergerequests.latest_for_task(task["id"])
+    if not mr or (mr.get("check_status") or "").strip() != "failed":
+        return None
+    head = (mr.get("check_head") or "").strip()
+    current = mergerequests.current_head(mr)
+    if head and current and head != current:
+        return None
+    short = head[:8] or "current head"
+    marker = f"failing check on {short}"
+    output = (mr.get("check_output") or "").strip()[-3000:]
+    if any(m["kind"] == "worker_started" and marker in (m.get("text") or "")
+           for m in thread):
+        return Decision(action="fail",
+                        reason=(f"the daemon's check failed on {short} after an "
+                                f"engineer retry: {output[-500:]}"),
+                        why="rule: check still failing")
+    return Decision(
+        action="spawn_worker", role="engineer",
+        instruction=(f"Fix the {marker}. Run the configured check, correct the code "
+                     "or tests it reports, commit, and update the merge request with "
+                     "open_mr. Do not change the check command or delete/skip "
+                     f"unrelated tests.\n\nCheck output:\n{output}"),
+        why=f"rule: check failed on {short}")
 
 
 def _obvious_step(task: dict, thread: list) -> Optional[Decision]:
@@ -853,51 +870,38 @@ def _obvious_step(task: dict, thread: list) -> Optional[Decision]:
     if last_result_idx >= 0 and _has_later_human_or_external(last_result_idx):
         return None
 
-    # Case a: engineer delivered an MR, and no reviewer has run since.
+    # Case a: engineer delivered an MR, or committed without opening one.
     def _check_engineer_result_needs_review() -> Optional[Decision]:
-        """Spawn reviewer after engineer reports result + MR exists + no reviewer since."""
-        # Find the last result from an engineer (the first role that isn't reviewer/mr-reviewer).
-        engineer_result_idx = -1
-        for i in reversed(range(len(thread))):
-            m = thread[i]
-            if m["kind"] == "result" and m["author"] != "orchestrator":
-                # This is a result from a worker. Check if it's from a non-reviewer.
-                role = m["author"]
-                if "review" not in (role or "").lower() and role != "qa":
-                    engineer_result_idx = i
-                    break
-
+        engineer_result_idx = next((i for i in reversed(range(len(thread)))
+            if thread[i]["kind"] == "result"
+            and thread[i]["author"] != "orchestrator"
+            and "review" not in (thread[i]["author"] or "").lower()
+            and thread[i]["author"] != "qa"), -1)
         if engineer_result_idx < 0:
             return None
+        if any(m["kind"] == "result" and "review" in (m["author"] or "").lower()
+               for m in thread[engineer_result_idx + 1:]):
+            return None
 
-        # Check that an MR exists.
         mr = mergerequests.latest_for_task(task["id"])
         if not mr:
+            if any(m["kind"] == "commit" for m in thread):
+                return Decision(
+                    action="spawn_worker", role="engineer",
+                    instruction=("Your commits are on the branch but no merge request was opened. "
+                                 "Open it with open_mr now; do not change the code."),
+                    why="rule: committed work has no merge request")
             return None
-        # The branch's own independent review (mr-reviewer, spawned by open_mr)
-        # is a review too: while it runs, or once it has a verdict, a second
-        # reviewer here would only duplicate it — the pass says so itself.
-        # "pending" counts as running: open_mr records it before the review
-        # hook spends ~30s on the check, and in that window this rule used to
-        # see no review at all and stand up a second reviewer — 83 of 88 MR
-        # openings on burshtyn-game got two.
+
         review = _mr_review(task["id"])
         if review["running"] or review["verdict"] in ("pending", "approved", "changes_requested"):
             return None
-
-        # Check that no reviewer result message comes after the engineer result.
-        for m in thread[engineer_result_idx + 1:]:
-            if m["kind"] == "result" and "review" in (m["author"] or "").lower():
-                return None  # reviewer has already run
-
-        instruction = (f"Verify the task goal is fully met: {task['goal']}. "
-                      "Start your final result with the single word APPROVED "
-                      "or with CHANGES REQUESTED.")
         return Decision(
             action="spawn_worker", role="reviewer",
-            instruction=instruction,
-            why="rule: engineer delivered an MR; review is next"
-        )
+            instruction=(f"Verify the task goal is fully met: {task['goal']}. "
+                         "Start your final result with the single word APPROVED "
+                         "or with CHANGES REQUESTED."),
+            why="rule: engineer delivered an MR; review is next")
 
     # Case b: reviewer approved and the MR check passed.
     def _check_reviewer_approved() -> Optional[Decision]:
@@ -951,11 +955,21 @@ def _obvious_step(task: dict, thread: list) -> Optional[Decision]:
             if mr.get("status") != "merged":
                 block = mergerequests.auto_merge_block_reason(mr)
                 if block is not None:
+                    target = mr.get("target_branch") or "main"
+                    short = (mergerequests.current_head(mr) or mr.get("check_head") or "current")[:8]
+                    marker = f"resolve auto-merge block on {short}"
+                    if any(m["kind"] == "worker_started" and marker in (m.get("text") or "")
+                           for m in thread):
+                        return Decision(action="fail",
+                                        reason=(f"auto-merge remained blocked after an engineer "
+                                                f"retry on {short}: {block}"),
+                                        why="rule: auto-merge still blocked")
                     return Decision(
                         action="spawn_worker", role="engineer",
-                        instruction=(f"The MR is approved and the check passed, but auto-merge "
-                                     f"cannot deliver it: {block} — rebase or resolve the "
-                                     f"conflicts, commit, and update the merge request with open_mr."),
+                        instruction=(f"{marker}. The MR is approved and the check passed, but "
+                                     f"auto-merge cannot deliver it: {block}. Run `git merge {target}` "
+                                     "in your checkout, resolve any conflicts, commit, and update "
+                                     "the merge request with open_mr."),
                         why="rule: auto-merge is blocked")
                 return None  # the sweep will land it — not done until it is merged
 
@@ -985,6 +999,11 @@ def _obvious_step(task: dict, thread: list) -> Optional[Decision]:
         """Spawn engineer when reviewer requests changes and no engineer has run since."""
         if not _reviewer_changes_unaddressed(thread):
             return None
+        limit = int(get_config("max_review_loops", 3) or 3)
+        if sum(1 for m in thread if _is_changes_requested(m)) >= limit:
+            return Decision(action="fail",
+                            reason=f"review loop limit reached ({limit} rounds)",
+                            why="rule: review loop bounded")
         return Decision(
             action="spawn_worker", role="engineer",
             instruction="Address the reviewer's requested changes on this branch (see the latest reviewer result in the thread), commit, and update the merge request with open_mr.",
@@ -1118,14 +1137,11 @@ async def handle_event(
     if event_type != "human_replied":
         over = _budget_exceeded(task_id)
         if over:
-            store.post_message(task_id, "orchestrator", kind="note",
-                               text=f"[ask_human] budget guard — {over}")
-            store.post_message(task_id, "orchestrator", kind="question",
-                               text=f"{over} Reply to continue, or leave it parked.")
-            store.set_status(task_id, "waiting")
-            notify.send("task_parked", task_id=task_id,
-                        title=store.task_display_title(task), reason=over)
-            return Decision(action="ask_human", question=over, why="budget guard"), None
+            if over.startswith("daily budget"):
+                pause(task_id, "budget", f"[budget] {over}")
+                return Decision(action="noop", why="budget guard"), None
+            await _terminate(task_id, "failed", reason=over)
+            return Decision(action="fail", reason=over, why="budget guard"), None
 
     # Single-agent mode: a task with a pinned agent skips the orchestrator
     # entirely — that one agent handles it solo, and its result completes the
@@ -1139,19 +1155,25 @@ async def handle_event(
         await _terminate(task_id, "failed", reason="pass budget exceeded — stopped to avoid runaway cost")
         return Decision(action="fail", reason="pass budget exceeded", why="budget"), None
 
+    from .config import get_config
+    max_runs = int(get_config("max_worker_runs_per_task", DEFAULT_MAX_WORKER_RUNS) or 0)
+    if max_runs and sum(1 for m in store.get_thread(task_id)
+                        if m["kind"] == "worker_started") >= max_runs:
+        reason = f"worker run budget exceeded ({max_runs} runs) — stopping to avoid runaway cost"
+        store.post_message(task_id, "orchestrator", kind="note", text=f"[fail] {reason}")
+        await _terminate(task_id, "failed", reason=reason)
+        return Decision(action="fail", reason=reason, why="worker run budget"), None
+
     # No-result escalation ladder: a role whose runs keep ending without a
-    # result stops being re-rolled onto the same runner. A worker_finished
-    # event folds the just-ended run into the persisted counter; at
-    # NO_RESULT_PAUSE_AFTER in a row the task parks with ONE message naming the
-    # failures and their last output. The next spawn after NO_RESULT_SWITCH_AFTER
-    # runs on the next runner option (see _queue_worker/_start_worker).
+    # result switches runner after NO_RESULT_SWITCH_AFTER and fails the task
+    # after NO_RESULT_PAUSE_AFTER (no human wait).
     if event_type == "worker_finished":
         _recount_no_result_streak(task_id)
     streak_role, streak = store.get_no_result_streak(task_id)
     if streak >= NO_RESULT_PAUSE_AFTER:
-        _pause_for_repeated_no_results(task_id, streak_role, streak)
-        return Decision(action="ask_human",
-                        question=f"worker {streak_role} kept ending without a result",
+        await _fail_for_repeated_no_results(task_id, streak_role, streak)
+        return Decision(action="fail",
+                        reason=f"worker {streak_role} kept ending without a result",
                         why="repeated no-result endings"), None
 
     # Someone else is already reviewing this task's branch: wait for that
@@ -1160,8 +1182,14 @@ async def handle_event(
     # Except when a CHANGES REQUESTED verdict is already on the thread and the
     # engineer has not run since: that is actionable now, and waiting would
     # swallow it until the independent review happens to finish (task-788f0e41:
-    # 30 minutes of dead time). Let those passes through to the rules.
+    # 30 minutes of dead time). Let those passes through to the rules. A merged
+    # MR is settled too: its late review task must not hold the origin task
+    # active forever after the merge event already arrived.
+    from . import mergerequests
+    latest_mr = mergerequests.latest_for_task(task_id)
+    branch_still_open = latest_mr is None or latest_mr.get("status") == "open"
     if (event_type != "human_replied"
+            and branch_still_open
             and _mr_review(task_id)["running"]
             and not _worker_in_flight(task_id)
             and not _reviewer_changes_unaddressed(store.get_thread(task_id))):
@@ -1180,11 +1208,11 @@ async def handle_event(
                 store.post_message(task_id, "orchestrator", kind="note", text=decision_text)
         return decision, None
 
+    thread = store.get_thread(task_id)
     thread_text = store.render_thread(task_id, for_prompt=True)
 
-    # Try obvious rules first, before asking the model.
-    thread = store.get_thread(task_id)
-    decision = _obvious_step(task, thread)
+    # Deterministic rules first: failed check, then obvious thread states.
+    decision = _check_failed(task, thread) or _obvious_step(task, thread)
     if decision is None:
         # No obvious rule matched; ask the model.
         decide = decide_fn or _decide
@@ -1321,6 +1349,7 @@ async def _handle_single_agent(task: dict) -> tuple:
 _PAUSE_NOTES = {
     "closed": "It resumes on its own when Sisyphus opens again.",
     "limits": "It resumes on its own once a window resets.",
+    "budget": "It resumes on its own when the budget resets.",
     "stopped": "Press Resume (or reply) to continue.",
 }
 
@@ -1430,39 +1459,31 @@ def _queue_worker(task_id: str, role: str) -> bool:
     streak_role, streak = store.get_no_result_streak(task_id)
     want_switch = streak_role == role and streak >= NO_RESULT_SWITCH_AFTER
     choice = model_classes.choose(role, skip=1 if want_switch else 0)
-
-    if want_switch:
-        if choice.source in ("pin", "default"):
-            # A pin is an explicit choice and a class with no options has no
-            # alternative to switch to. Say so; the next failure pauses.
-            store.post_message(
-                task_id, "orchestrator", kind="note",
-                text=(f"[spawn_worker] {role} ended without a result {streak} times in a "
-                      f"row but has no alternative runner — retrying on the same one; the "
-                      f"next failure will pause the task"))
-        elif choice.source == "class" and choice.runner is None:
-            # skip=1 exhausted the class. If the FIRST option is usable this is
-            # "no alternative to switch to", not "everything at its limit".
+    if choice.runner is None:
+        if want_switch:
             first = model_classes.choose(role)
-            if first.runner is None:
-                cls = model_classes.class_of(agents.get_agent(role) or {})
-                _park_for_limits(task_id, role, choice.why_none(cls))
-                return False
+            if first.runner is not None:
+                store.post_message(
+                    task_id, "orchestrator", kind="note",
+                    text=(f"[spawn_worker] {role} ended without a result {streak} times "
+                          "in a row but has no alternative runner (no second runner in "
+                          "its model class) — retrying on the same one"))
+                choice = first
+        if choice.runner is None:
+            cls = model_classes.class_of(agents.get_agent(role) or {})
+            _park_for_limits(task_id, role, choice.why_none(cls))
+            return False
+    elif want_switch:
+        if choice.source in ("pin", "default"):
             store.post_message(
                 task_id, "orchestrator", kind="note",
                 text=(f"[spawn_worker] {role} ended without a result {streak} times in a "
-                      f"row but its model class has no second runner — retrying on the "
-                      f"same one; the next failure will pause the task"))
-            choice = first
+                      "row but has no alternative runner — retrying on the same one"))
         else:
             store.post_message(
                 task_id, "orchestrator", kind="note",
                 text=(f"[spawn_worker] {role} ended without a result {streak} times in a "
-                      f"row — switching to the next runner in its model class"))
-    elif choice.runner is None and choice.source == "class":
-        cls = model_classes.class_of(agents.get_agent(role) or {})
-        _park_for_limits(task_id, role, choice.why_none(cls))
-        return False
+                      "row — switching to the next runner in its model class"))
     # Bound total concurrency: the run waits for a free slot. The marker keeps
     # the wait visible — to the human, and to the decider, whose passes would
     # otherwise see "no worker in flight" and spawn duplicates (a live failure:
@@ -1573,8 +1594,10 @@ async def _execute(task_id: str, decision: Decision):
             emit(child["id"], "created")
         return None
     if decision.action == "ask_human":
-        store.post_message(task_id, "orchestrator", kind="question", text=decision.question or "")
-        store.set_status(task_id, "waiting", cause="the orchestrator asked you")
+        question = decision.question or decision.why or "needs a human decision"
+        store.post_message(task_id, "orchestrator", kind="note",
+                           text=f"needs human decision: {question}")
+        await _terminate(task_id, "failed", reason=f"needs human decision: {question}")
         return None
     if decision.action == "answer":
         # The deliverable IS the answer: it goes on the thread as the task's
@@ -1828,6 +1851,11 @@ def rescue_stalled(stall_after: int = STALL_AFTER_SECONDS) -> int:
         )
         emit(task_id, "worker_finished")
         ids.append(task_id)
+
+    for task in store.list_tasks(status="paused"):
+        if task.get("pause_kind") == "budget" and _budget_exceeded(task["id"]) is None:
+            resume(task["id"], "budget is available again")
+            ids.append(task["id"])
     return len(ids)
 
 

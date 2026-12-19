@@ -132,14 +132,21 @@ class TestCreateWorktree:
 
     def test_a_stale_registration_self_heals(self, bare):
         """A worktree directory deleted without `git worktree prune` leaves a
-        registration that blocks re-adding the same path — the failure its own
-        comment says bit production three times."""
+        registration that blocks re-adding the same path."""
         import shutil
         bare_path, _ = bare
         wt = worktree.create_worktree(str(bare_path), "task-1", "engineer", "feature")
         shutil.rmtree(wt)                       # deliberately not pruned
         again = worktree.create_worktree(str(bare_path), "task-1", "engineer", "feature")
         assert os.path.isdir(again)
+
+    def test_a_reused_attached_worktree_returns_to_its_branch(self, bare):
+        bare_path, _ = bare
+        wt = worktree.create_worktree(str(bare_path), "task-1", "engineer", "feature")
+        assert _git(wt, "checkout", "main").returncode == 0
+        again = worktree.create_worktree(str(bare_path), "task-1", "engineer", "feature")
+        assert again == wt
+        assert _git(wt, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip() == "feature"
 
     def test_an_unknown_branch_raises_rather_than_returning_a_bad_path(self, bare):
         bare_path, _ = bare

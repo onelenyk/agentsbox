@@ -17,6 +17,8 @@ KNOWN_RESOURCES = [
     ("CONTRIBUTING.md", "Contributing guide"),
     ("README.md", "Readme"),
     (".sisyphus", "Sisyphus notes"),
+    (".opencode", "opencode config dir"),
+    (".claude", "Claude config dir"),
 ]
 
 

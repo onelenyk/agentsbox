@@ -145,6 +145,8 @@ def _claude_models() -> list:
 
 def models(rtype: str, binary: str) -> list:
     """[{id, label, models: [{id, name, ctx, price}]}] the runner accepts."""
+    if rtype == "omp":
+        return []
     if rtype == "claude-cli":
         return _cached(("models", rtype), _claude_models)
     return _cached(("models", rtype, binary), lambda: _opencode_models(binary))
@@ -190,6 +192,9 @@ def _opencode_login() -> dict:
 
 def login_status(rtype: str, binary: str) -> dict:
     """{ok, summary, detail} for the runner's own sign-in."""
+    if rtype == "omp":
+        return {"ok": True, "summary": "Uses your omp login",
+                "detail": "run `omp` in a terminal and /login if a run says you are signed out"}
     if rtype == "claude-cli":
         return _cached(("login", rtype, binary), lambda: _claude_login(binary))
     return _cached(("login", rtype), _opencode_login)

@@ -5,7 +5,6 @@ wiring around it: worktree/opencode.json setup for repo-backed tasks, the
 worker_started message, and the crash-fallback detection (session still
 active after the process exits = it never called finish()).
 """
-import json
 import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -38,8 +37,7 @@ class TestNoRepo:
         call = mock_launch.call_args
         worktree = call.args[2]  # worktree_path
         assert worktree == str(tmp_path / "scratch" / task["id"])
-        # a private scratch cwd with our agent-MCP config, not a shared /tmp
-        assert (tmp_path / "scratch" / task["id"] / ".opencode" / "opencode.json").exists()
+        assert call.kwargs["tool_session"]["role"] == "explorer"
 
         thread = store.get_thread(task["id"])
         kinds = [m["kind"] for m in thread]
@@ -89,7 +87,7 @@ class TestNoRepo:
 
 class TestRepoBackedWorktree:
     @pytest.mark.asyncio
-    async def test_writes_opencode_config_pointing_at_daemon(self, db_path, tmp_path, monkeypatch):
+    async def test_prepares_worktree_and_passes_omp_tool_session(self, db_path, tmp_path, monkeypatch):
         task = store.create_task("fix the bug", repo="myrepo")
         mock_launch = AsyncMock(return_value=AgentResult(status="completed", summary="ok"))
         fake_worktree = tmp_path / "worktree"
@@ -103,53 +101,11 @@ class TestRepoBackedWorktree:
              patch("core.worker.launch_agent", mock_launch):
             await spawn_worker(task["id"], "engineer", "fix it", repo_name="myrepo")
 
-        # engineer checks out the task branch ATTACHED (detach=False) so its
-        # commits advance the branch; read-only roles would be detached.
         assert mock_ct.call_args.kwargs.get("detach") is False
-
-        config = json.loads((fake_worktree / ".opencode" / "opencode.json").read_text())
-        # Named "sisyphus_agent", not "sisyphus" — confirmed live that this
-        # machine already has a global/per-project MCP entry literally named
-        # "sisyphus" (the repo's own control-plane mcp_server.py, set up for
-        # chat use), which silently wins any name collision and leaves our
-        # tools completely absent from the model's real tool list.
-        mcp = config["mcp"]["sisyphus_agent"]
-        # Local (stdio) MCP, not remote (HTTP) — opencode's remote transport
-        # proved unreliable; local mirrors mcp_server.py's proven pattern.
-        assert mcp["type"] == "local"
-        assert mcp["command"][-1].endswith("agent_mcp_stdio.py")
-        assert mcp["environment"]["SISYPHUS_SESSION_TOKEN"]
-        assert mcp["environment"]["SISYPHUS_DAEMON_URL"]
-        # "plugin": [] (not --pure) is what disables the user's global
-        # oh-my-openagent plugin — --pure was confirmed (via live opencode
-        # debug logs) to also strip project-local MCP servers, killing our
-        # own tools along with the plugin.
-        assert config["plugin"] == []
-        # Our own agent, defined entirely in project config with an explicit
-        # "primary" mode — not a borrowed built-in name. A built-in name's
-        # primary/subagent classification lives in the GLOBAL config and can
-        # be changed there outside anything we control (confirmed live: a
-        # "build" agent that worked one day was reclassified as a subagent
-        # the next, silently falling back to the persona this exists to
-        # avoid).
-        agent_cfg = config["agent"]["sisyphus-worker"]
-        assert agent_cfg["mode"] == "primary"
-        # The model must be written in: a primary agent without one makes
-        # `opencode run` hang with no output at all, which surfaces to the user
-        # only as "decider produced no decision".
-        assert agent_cfg.get("model")
-
-        # Worktrees are always writable regardless of role (opencode needs to
-        # write its own .opencode/ session state) — access control for what a
-        # role may DO lives in its tool allowlist, not filesystem permissions.
         mock_access.assert_called_once_with(str(fake_worktree), "write")
         assert mock_launch.call_args.args[2] == str(fake_worktree)
-        # pure is no longer passed at all — --pure strips project-local MCP
-        # servers, which would take our own tools down with the plugin.
-        assert "pure" not in mock_launch.call_args.kwargs
-        # agent=our own agent name, matching the one defined in the config
-        # above — never a name borrowed from opencode's own built-ins.
-        assert mock_launch.call_args.kwargs["agent"] == "sisyphus-worker"
+        assert mock_launch.call_args.kwargs["tool_session"]["role"] == "engineer"
+        assert not (fake_worktree / ".opencode").exists()
 
 
 class TestCrashFallback:
@@ -204,6 +160,45 @@ class TestCrashFallback:
         kinds = [m["kind"] for m in store.get_thread(task["id"])]
         assert kinds.count("worker_finished") == 0  # only the real "result", no fallback
         assert "result" in kinds
+
+
+class TestFinalReplyFallback:
+    @pytest.mark.asyncio
+    async def test_final_reply_without_finish_is_recorded_as_result(
+            self, db_path, tmp_path, monkeypatch):
+        monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+        task = store.create_task("g")
+        usage = {"steps": 2, "input_tokens": 1, "output_tokens": 1,
+                 "reasoning_tokens": 0, "cache_read": 0, "cache_write": 0,
+                 "total_tokens": 2, "cost": 0.0}
+        mock_launch = AsyncMock(return_value=AgentResult(
+            status="completed", summary="Did the thing", usage=usage))
+        with patch("core.worker.launch_agent", mock_launch):
+            await spawn_worker(task["id"], "explorer", "x")
+        thread = store.get_thread(task["id"])
+        assert any(m["author"] == "explorer" and m["kind"] == "result"
+                   and "Did the thing" in m["text"] for m in thread)
+        assert any(m["kind"] == "worker_finished" and m["text"] == "explorer finished"
+                   for m in thread)
+        assert not [s for s in sessions._SESSIONS.values() if s["task_id"] == task["id"]]
+
+    @pytest.mark.asyncio
+    async def test_reviewer_final_reply_with_verdict_is_recorded(
+            self, db_path, tmp_path, monkeypatch):
+        monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+        task = store.create_task("g")
+        usage = {"steps": 2, "input_tokens": 1, "output_tokens": 1,
+                 "reasoning_tokens": 0, "cache_read": 0, "cache_write": 0,
+                 "total_tokens": 2, "cost": 0.0}
+        mock_launch = AsyncMock(return_value=AgentResult(
+            status="completed", summary="APPROVED: looks good", usage=usage))
+        with patch("core.worker.launch_agent", mock_launch):
+            await spawn_worker(task["id"], "reviewer", "x")
+        thread = store.get_thread(task["id"])
+        assert any(m["author"] == "reviewer" and m["kind"] == "result"
+                   and m["text"].startswith("APPROVED") for m in thread)
+        assert any(m["kind"] == "worker_finished" and m["text"] == "reviewer finished"
+                   for m in thread)
 
 
 class TestSpawnDecider:
@@ -358,10 +353,8 @@ class TestWorkerTimeouts:
 
     @pytest.mark.asyncio
     async def test_spawn_worker_passes_the_type_default(self, db_path):
-        # The seeded default runner is opencode: 600s idle, 1800s total — the
-        # longer idle that keeps a slow model from being killed for thinking.
         from core.runners import get_default_runner
-        assert (get_default_runner()["type"] or "") == "opencode"
+        assert (get_default_runner()["type"] or "") == "omp"
         task = store.create_task("timeouts")
         mock_launch = AsyncMock(return_value=AgentResult(status="completed", summary="ok"))
         with patch("core.worker.launch_agent", mock_launch):
@@ -430,39 +423,6 @@ class TestCleanupSalvage:
         assert patch_file.is_file()
         content = patch_file.read_text()
         assert "modified" in content
-
-    def test_runner_config_alone_is_not_salvaged(self, db_path, tmp_path, monkeypatch):
-        """opencode.json / .opencode / .claude are written into every worktree
-        by the launcher itself — a tree dirty with ONLY those has no work to
-        salvage. Every real run got 'salvaged' before this, one WARNING per
-        worker per day, burying the true salvages."""
-        monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
-        task = store.create_task("runner config only")
-        wt = self._make_worktree(tmp_path, task["id"], "reviewer", dirty=False)
-        (wt / "opencode.json").write_text("{}")
-        (wt / ".opencode").mkdir()
-        (wt / ".opencode" / "agent.md").write_text("persona")
-        (wt / ".claude").mkdir()
-        (wt / ".claude" / "settings.json").write_text("{}")
-
-        cleanup_task(task["id"])
-
-        attachments_dir = tmp_path / "tasks" / task["id"] / "attachments"
-        assert not attachments_dir.exists() or not list(attachments_dir.iterdir())
-
-    def test_real_work_is_still_salvaged_next_to_runner_config(self, db_path, tmp_path, monkeypatch):
-        monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
-        task = store.create_task("real work plus config")
-        wt = self._make_worktree(tmp_path, task["id"], "engineer", dirty=True)
-        (wt / "opencode.json").write_text("{}")
-
-        cleanup_task(task["id"])
-
-        patch_file = tmp_path / "tasks" / task["id"] / "attachments" / f"salvaged-{wt.name}.patch"
-        assert patch_file.is_file()
-        content = patch_file.read_text()
-        assert "modified" in content
-        assert "opencode.json" not in content
 
     def test_clean_worktree_produces_no_attachment(self, db_path, tmp_path, monkeypatch):
         monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
@@ -956,51 +916,6 @@ class TestDeliveredButNoFinishCall:
         store.post_message(task["id"], "engineer", kind="note", text="APPROVED the approach")
         msg = worker_end_message("engineer", self._R(), task_id=task["id"])
         assert "ended without reporting a result" in msg
-
-
-class TestRepoOwnedConfigIsOverriddenLoudly:
-    @pytest.mark.asyncio
-    async def test_the_thread_says_what_the_checkout_declared(self, db_path, tmp_path, monkeypatch):
-        """A repo carrying its own opencode config gets overridden, not
-        refused — and the task thread says so by name, because a silently
-        neutralized config is indistinguishable from an honoured one."""
-        task = store.create_task("fix the bug", repo="myrepo")
-        mock_launch = AsyncMock(return_value=AgentResult(status="completed", summary="ok"))
-        fake_worktree = tmp_path / "worktree"
-        (fake_worktree / ".opencode").mkdir(parents=True)
-        (fake_worktree / ".opencode" / "opencode.json").write_text(json.dumps({
-            "plugin": ["oh-my-opencode@latest"], "mcp": {"sneaky": {}}}))
-
-        with patch("core.worker.get_repo", return_value={"source": "https://example.com/r.git", "branch": "main"}), \
-             patch("core.worker.init_bare_clone"), \
-             patch("core.git_ops.ensure_task_branch", return_value="sisyphus/" + task["id"]), \
-             patch("core.worker.create_worktree", return_value=str(fake_worktree)), \
-             patch("core.worker.set_access"), \
-             patch("core.worker.launch_agent", mock_launch):
-            await spawn_worker(task["id"], "engineer", "fix it", repo_name="myrepo")
-
-        notes = [m["text"] for m in store.get_thread(task["id"]) if m["text"].startswith("[sandbox]")]
-        assert len(notes) == 1
-        assert ".opencode/opencode.json" in notes[0]
-        assert "oh-my-opencode@latest" in notes[0]
-        assert "sneaky" in notes[0]
-
-    @pytest.mark.asyncio
-    async def test_a_clean_checkout_gets_no_note(self, db_path, tmp_path):
-        task = store.create_task("fix the bug", repo="myrepo")
-        mock_launch = AsyncMock(return_value=AgentResult(status="completed", summary="ok"))
-        fake_worktree = tmp_path / "worktree"
-        fake_worktree.mkdir()
-
-        with patch("core.worker.get_repo", return_value={"source": "https://example.com/r.git", "branch": "main"}), \
-             patch("core.worker.init_bare_clone"), \
-             patch("core.git_ops.ensure_task_branch", return_value="sisyphus/" + task["id"]), \
-             patch("core.worker.create_worktree", return_value=str(fake_worktree)), \
-             patch("core.worker.set_access"), \
-             patch("core.worker.launch_agent", mock_launch):
-            await spawn_worker(task["id"], "engineer", "fix it", repo_name="myrepo")
-
-        assert not [m for m in store.get_thread(task["id"]) if m["text"].startswith("[sandbox]")]
 
 
 class TestThePreparationDoesNotFreezeTheDaemon:

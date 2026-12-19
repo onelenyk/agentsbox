@@ -24,75 +24,42 @@ def init_bare_clone(repo_url: str, bare_path: str) -> str:
 
 def create_worktree(bare_path: str, run_id: str, step_id: str,
                     branch: str = "main", detach: bool = False) -> str:
-    """Create a git worktree for a specific worker.
+    """Create or refresh a worker worktree for *branch*.
 
-    Worktrees are placed outside the bare clone at:
-        {workspace}/repos/worktrees/{run_id}_{step_id}
-
-    This avoids Git admin directory name truncation issues when
-    worktrees are nested inside the bare clone.
-
-    *detach*: check out *branch* detached (a read-only role — explorer/reviewer)
-    so it doesn't hold the branch and block the engineer from committing to it.
-    The engineer checks out attached (detach=False), so its commits advance the
-    branch. Only one worktree may hold a branch attached at a time — a git rule
-    this split respects.
-    """
+    Engineers get it attached so commits advance the branch; read-only roles
+    get it detached because only one worktree may hold a branch attached."""
     worktree_dir = (REPOS_DIR / "worktrees").resolve()
     worktree_path = worktree_dir / f"{run_id}_{step_id}"
 
+    def git(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args],
+                              capture_output=True, text=True)
+
     if worktree_path.exists():
-        # A reused worktree is frozen at the state it was created with. For a
-        # detached (read-only) role that is a live bug: a reviewer re-spawned
-        # after CHANGES REQUESTED would re-review the previous round's files
-        # forever. Refresh it to the branch's current tip.
+        res = None
         if detach:
-            subprocess.run(
-                ["git", "-C", str(worktree_path), "checkout", "--detach", branch],
-                capture_output=True, text=True,
-            )
+            res = git(worktree_path, "checkout", "--detach", branch)
+        elif git(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip() != branch:
+            # An agent moved the checkout to another branch; never let a
+            # re-spawn inherit it — its commits would miss the MR.
+            res = git(worktree_path, "checkout", branch)
+        if res is not None and res.returncode != 0:
+            raise RuntimeError(f"Failed to refresh worktree to {branch}: {res.stderr.strip()}")
         return str(worktree_path)
 
     worktree_dir.mkdir(parents=True, exist_ok=True)
 
-    add = ["git", "-C", bare_path, "worktree", "add"]
-    if detach:
-        add.append("--detach")
-    add += [str(worktree_path), branch]
-    result = subprocess.run(add, capture_output=True, text=True)
+    def add(extra=()):
+        return git(bare_path, "worktree", "add", *extra, str(worktree_path), branch)
 
-    if result.returncode != 0 and "already registered worktree" in result.stderr:
-        # A worktree dir removed without `git worktree prune` leaves a stale
-        # registration that blocks re-adding the same path (bit us three times
-        # in production). Self-heal: prune and retry once.
-        subprocess.run(["git", "-C", bare_path, "worktree", "prune"],
-                       capture_output=True, text=True)
-        result = subprocess.run(add, capture_output=True, text=True)
-
-    if result.returncode != 0:
-        if "already used by worktree" in result.stderr and not detach:
-            detached_result = subprocess.run(
-                ["git", "-C", bare_path, "worktree", "add",
-                 "--detach", str(worktree_path), branch],
-                capture_output=True, text=True
-            )
-            if detached_result.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to create detached worktree: "
-                    f"{detached_result.stderr}"
-                )
-            return str(worktree_path)
-
-        if "submodule" in result.stderr.lower():
-            raise RuntimeError(
-                f"Submodule support not available: {result.stderr}"
-            )
-        if "lfs" in result.stderr.lower():
-            raise RuntimeError(
-                f"Git-LFS support not available: {result.stderr}"
-            )
+    result = add(("--detach",) if detach else ())
+    if result.returncode and "already registered worktree" in result.stderr:
+        git(bare_path, "worktree", "prune")
+        result = add(("--detach",) if detach else ())
+    if result.returncode and "already used by worktree" in result.stderr and not detach:
+        result = add(("--detach",))
+    if result.returncode:
         raise RuntimeError(f"Failed to create worktree: {result.stderr}")
-
     return str(worktree_path)
 
 

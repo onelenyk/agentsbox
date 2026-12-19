@@ -1,9 +1,4 @@
-"""Quick one-shot AI helpers via the local runner (opencode) — no new model HTTP.
-
-Used by the AI conflict merge (mergerequests.ai_conflict_resolver): `run_prompt` runs
-`opencode run <prompt>` in a scratch dir, and `find_json` reads the JSON the
-model prints.
-"""
+"""Quick one-shot AI helpers via omp — no new model HTTP."""
 import json
 import logging
 import os
@@ -22,35 +17,23 @@ _ONESHOT_PREAMBLE = (
 
 
 def run_prompt(prompt: str, timeout: int = 60) -> str:
-    """One-shot local AI call through the default runner (opencode), forced to the
-    runner's cheap/fast model. Returns the model's stdout text. No new model HTTP.
-
-    `opencode run` is an *agentic* runtime, not a plain completion: left to the
-    user's global config it loads a heavy persona (plugins, skills, memory) and,
-    prompted to "plan against a project", will wander off reading files in a
-    tool-using loop — turning a ~10s answer into a 2-minute exploration that then
-    times out or emits non-parseable tool noise. `--pure` drops the global
-    plugins (we don't use project-local MCP here, so nothing we need is lost) and
-    the preamble forbids tool use, making the call a fast, deterministic
-    completion."""
+    """One-shot omp call in print mode for a fast, tool-free JSON answer."""
     from core.runner_detect import resolve
     from core.runners import get_default_runner
+    from core import runner_profiles
 
     runner = get_default_runner()
     if not runner:
         raise RuntimeError("no default runner configured")
     binary = resolve(runner["binary"]) or runner["binary"]
-
-    from core import runner_profiles
     env = dict(os.environ)
-    env.update(runner_profiles.build_env("opencode", runner))
-
-    # Force the runner's model — opencode's default agent otherwise picks a slower
-    # model and the call takes ~5x longer.
+    env.update(runner_profiles.build_env("omp", runner))
     model_args = ["--model", runner["model"]] if runner.get("model") else []
+    argv = [binary, "-p", "--no-session", "--no-extensions", "--no-skills",
+            *model_args, _ONESHOT_PREAMBLE + prompt]
     with tempfile.TemporaryDirectory(prefix="sisyphus-ai-") as d:
-        proc = subprocess.run([binary, "run", "--pure", *model_args, _ONESHOT_PREAMBLE + prompt],
-                              capture_output=True, text=True, timeout=timeout, cwd=d, env=env)
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout, cwd=d, env=env)
     return proc.stdout or ""
 
 

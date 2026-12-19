@@ -89,11 +89,11 @@ def provider_of(runner: dict, model: str = "") -> str:
     an API key it bills per token ("anthropic"). opencode names the provider as
     the model's prefix — "opencode-go/deepseek-v4-flash" spends OpenCode Go."""
     from .runners import auth_mode
-    rtype = ((runner or {}).get("type") or "opencode").strip()
+    rtype = ((runner or {}).get("type") or "omp").strip()
     if rtype == "claude-cli":
         return "claude" if auth_mode(runner) == "login" else "anthropic"
     model = (model or (runner or {}).get("model") or "").strip()
-    return model.split("/", 1)[0] if "/" in model else (model or "opencode")
+    return model.split("/", 1)[0] if "/" in model else (model or rtype)
 
 
 def is_subscription(provider: str) -> bool:

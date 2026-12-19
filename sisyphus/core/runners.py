@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 def validate_type(runner_type: str) -> str:
     """Normalise and check a runner type, or raise ValueError."""
-    rtype = (runner_type or "").strip() or "opencode"
+    rtype = (runner_type or "").strip() or "omp"
     if rtype not in RUNNER_TYPES:
         raise ValueError(
             f"unsupported runner type {rtype!r}; supported: {', '.join(RUNNER_TYPES)}"
@@ -64,7 +64,7 @@ def init_runners_table():
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL UNIQUE,
             binary TEXT NOT NULL,
-            type TEXT NOT NULL DEFAULT 'opencode',
+            type TEXT NOT NULL DEFAULT 'omp',
             model TEXT NOT NULL DEFAULT '',
             api_key_env TEXT DEFAULT '',
             base_url TEXT DEFAULT '',
@@ -94,6 +94,11 @@ def init_runners_table():
     existing = conn.execute("SELECT COUNT(*) FROM runners").fetchone()[0]
     if existing == 0:
         _seed_default_runner(conn)
+    elif not conn.execute(
+            f"SELECT 1 FROM runners WHERE type IN ({','.join('?' * len(RUNNER_TYPES))}) LIMIT 1",
+            RUNNER_TYPES).fetchone():
+        conn.execute("UPDATE runners SET is_default = 0")
+        _seed_default_runner(conn)
     conn.close()
 
 
@@ -105,23 +110,17 @@ def _seed_default_runner(conn):
     conn.execute(
         """INSERT INTO runners (id, name, binary, type, model, api_key_env, base_url,
            is_default, enabled, extra_args, health_status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, '[]', 'unknown', ?, ?)""",
-        (
-            rid, "opencode-default", "opencode", "opencode",
-            get_config("default_model", "deepseek"),
-            "OPENROUTER_API_KEY",
-            get_config("openrouter.base_url", "https://openrouter.ai/api/v1"),
-            now, now,
-        ),
+           VALUES (?, ?, ?, ?, ?, ?, '', 1, 1, '[]', 'unknown', ?, ?)""",
+        (rid, "omp-default", "omp", "omp", get_config("default_model", ""), "", now, now),
     )
     conn.commit()
-    logger.info("Seeded default runner: opencode-default (id=%s)", rid)
+    logger.info("Seeded default runner: omp-default (id=%s)", rid)
 
 
 def add_runner(
     name: str,
     binary: str,
-    runner_type: str = "opencode",
+    runner_type: str = "omp",
     model: str = "",
     api_key_env: str = "",
     base_url: str = "",
@@ -206,7 +205,7 @@ def resolve_runner(name: str = "") -> dict:
     if not runner:
         runner = get_default_runner()
     if not runner:
-        return {"binary": "opencode", "type": "opencode", "model": "",
+        return {"binary": "omp", "type": "omp", "model": "",
                 "api_key_env": "", "base_url": "", "extra_args": "[]"}
     return runner
 
@@ -333,7 +332,7 @@ async def health_check(runner_id: str) -> dict:
             issues.append("its API key is missing from the keychain — paste it again in Edit")
     elif mode == "login" and resolved:
         from .runner_catalog import login_status
-        rtype = (runner.get("type") or "").strip() or "opencode"
+        rtype = (runner.get("type") or "").strip() or "omp"
         st = await asyncio.to_thread(login_status, rtype, resolved)
         if not st["ok"]:
             issues.append(f"{st['summary']} — {st['detail']}")
@@ -344,7 +343,7 @@ async def health_check(runner_id: str) -> dict:
         # absent here says nothing about whether a worker can authenticate.
         # This check used to flip such runners to "unhealthy" while they ran
         # perfectly well.
-        store = credential_store((runner.get("type") or "").strip() or "opencode")
+        store = credential_store((runner.get("type") or "").strip() or "omp")
         if store:
             notes.append(f"env var '{api_env}' is not set — falling back to {store}")
         else:

@@ -26,8 +26,7 @@ TIERS = {
         "test_notify",
         "test_obvious_steps", "test_orchestrator", "test_preflight", "test_repo_context",
         "test_repos", "test_reviews",
-        "test_runlogs", "test_runner_detect", "test_runner_profiles",
-        "test_runner_home", "test_runner_smoke", "test_runners",
+        "test_runlogs", "test_runner_detect", "test_runner_profiles", "test_runners",
         "test_sandbox_read_isolation",
         "test_sessions",
         "test_small_modules", "test_store", "test_usage", "test_worker_env",
@@ -46,8 +45,8 @@ TIERS = {
         "test_self_update", "test_self_update_restart",
     ],
     "process": [
-        "test_agent_mcp_stdio", "test_daemon_ctl", "test_launcher", "test_lifecycle", "test_orphans",
-        "test_sandbox",
+        "test_agent_mcp_stdio", "test_daemon_ctl", "test_lifecycle", "test_omp_rpc", "test_orphans",
+        "test_runner_smoke", "test_sandbox",
     ],
     "e2e": [
         "test_end_to_end", "test_notifications_browser",

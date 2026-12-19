@@ -28,10 +28,10 @@ class TestRunnerCRUD:
 
     def test_add_runner(self, db_path):
         init_runners_table()
-        r = add_runner("test-runner", "test-binary", "claude-cli", "opus", "API_KEY", "https://api.test.com")
+        r = add_runner("test-runner", "test-binary", "omp", "opus", "API_KEY", "https://api.test.com")
         assert r["name"] == "test-runner"
         assert r["binary"] == "test-binary"
-        assert r["type"] == "claude-cli"
+        assert r["type"] == "omp"
         assert r["model"] == "opus"
         assert r["api_key_env"] == "API_KEY"
         assert r["base_url"] == "https://api.test.com"
@@ -90,18 +90,18 @@ class TestRunnerCRUD:
 
     def test_timeout_columns_are_nullable_and_stored(self, db_path):
         init_runners_table()
-        r = add_runner("timed", "opencode", "opencode",
+        r = add_runner("timed", "omp", "omp",
                        idle_timeout=900, timeout=2700)
         assert r["idle_timeout"] == 900
         assert r["timeout"] == 2700
         # Blank (None) on create means "use the type default".
-        plain = add_runner("untimed", "opencode", "opencode")
+        plain = add_runner("untimed", "omp", "omp")
         assert plain["idle_timeout"] is None
         assert plain["timeout"] is None
 
     def test_update_can_set_and_clear_timeout_overrides(self, db_path):
         init_runners_table()
-        r = add_runner("timed", "opencode", "opencode")
+        r = add_runner("timed", "omp", "omp")
         set_row = update_runner(r["id"], idle_timeout=1200, timeout=3600)
         assert set_row["idle_timeout"] == 1200 and set_row["timeout"] == 3600
         # None is a REAL value for the nullable columns — it clears the
@@ -136,7 +136,7 @@ class TestRunnerCRUD:
 class TestRunnerHealth:
     def test_health_check_updates_status(self, db_path):
         init_runners_table()
-        r = add_runner("health-test", "opencode", model="test")
+        r = add_runner("health-test", "omp", model="test")
         result = asyncio.run(health_check(r["id"]))
         assert result["status"] in ("healthy", "unhealthy")
         assert result["checked_at"] is not None
@@ -153,7 +153,7 @@ class TestRunnerHealth:
         # installed, and a missing binary is (rightly) fatal on its own.
         import core.runner_detect
         monkeypatch.setattr(core.runner_detect, "resolve", lambda b: "/usr/bin/true")
-        r = add_runner("with-key-env", "opencode", "opencode",
+        r = add_runner("with-key-env", "omp", "omp",
                        api_key_env="SOME_ABSENT_KEY")
         result = asyncio.run(health_check(r["id"]))
         assert result["status"] == "healthy"
@@ -161,11 +161,11 @@ class TestRunnerHealth:
         assert row["health_status"] == "healthy"
         # Still surfaced, just not as a failure.
         assert "SOME_ABSENT_KEY" in (row["health_error"] or "")
-        assert "auth.json" in row["health_error"]
+        assert "omp login" in row["health_error"]
 
     def test_missing_binary_is_still_fatal(self, db_path):
         init_runners_table()
-        r = add_runner("ghost", "definitely-not-installed-xyz", "opencode")
+        r = add_runner("ghost", "definitely-not-installed-xyz", "omp")
         result = asyncio.run(health_check(r["id"]))
         assert result["status"] == "unhealthy"
         assert "not found" in result["error"]
@@ -183,14 +183,14 @@ class TestTheInstalledCliVersionIsWatched:
 
     def test_a_drifted_version_is_a_note_not_a_failure(self):
         from core import runner_profiles as rp
-        assert rp.version_note("opencode", rp.VERIFIED_VERSIONS["opencode"]) is None
-        note = rp.version_note("opencode", "99.0.0")
-        assert note and "99.0.0" in note and rp.VERIFIED_VERSIONS["opencode"] in note
+        assert rp.version_note("omp", rp.VERIFIED_VERSIONS["omp"]) is None
+        note = rp.version_note("omp", "99.0.0")
+        assert note and "99.0.0" in note and rp.VERIFIED_VERSIONS["omp"] in note
 
     def test_an_unreadable_version_says_nothing(self):
         from core import runner_profiles as rp
         assert rp.parse_version("command not found") == ""
-        assert rp.version_note("opencode", "") is None
+        assert rp.version_note("omp", "") is None
 
     @pytest.mark.asyncio
     async def test_health_reports_the_drift_and_stays_healthy(self, db_path, monkeypatch):
@@ -198,8 +198,8 @@ class TestTheInstalledCliVersionIsWatched:
         from types import SimpleNamespace
         from core import runners
 
-        r = runners.add_runner("probe", binary="opencode", runner_type="opencode")
-        monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/opencode")
+        r = runners.add_runner("probe", binary="omp", runner_type="omp")
+        monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/omp")
         monkeypatch.setattr("core.runner_catalog.login_status",
                             lambda rtype, binary: {"ok": True, "summary": "", "detail": ""})
         with patch.object(runners.subprocess, "run",
@@ -218,9 +218,9 @@ class TestHealthTellsTheTruthAboutABaseUrl:
         import urllib.error
         from core import runners
 
-        r = runners.add_runner("probe-url", binary="opencode", runner_type="opencode",
+        r = runners.add_runner("probe-url", binary="omp", runner_type="omp",
                                base_url="https://openrouter.ai/api/v1")
-        monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/opencode")
+        monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/omp")
         monkeypatch.setattr("core.runners._version_note", lambda runner, path: None)
         monkeypatch.setattr("core.runner_catalog.login_status",
                             lambda rtype, binary: {"ok": True, "summary": "", "detail": ""})
@@ -237,9 +237,9 @@ class TestHealthTellsTheTruthAboutABaseUrl:
         import urllib.error
         from core import runners
 
-        r = runners.add_runner("probe-dead", binary="opencode", runner_type="opencode",
+        r = runners.add_runner("probe-dead", binary="omp", runner_type="omp",
                                base_url="https://nope.invalid/v1")
-        monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/opencode")
+        monkeypatch.setattr("core.runner_detect.resolve", lambda b: "/abs/omp")
         monkeypatch.setattr("core.runners._version_note", lambda runner, path: None)
 
         def head(req, timeout=5):

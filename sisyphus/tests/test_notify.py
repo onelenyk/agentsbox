@@ -114,22 +114,24 @@ async def test_a_done_termination_stays_quiet(db_path, hook):
     assert hook.calls == []
 
 
-def test_parking_on_an_internal_error_reports_outward(db_path, hook):
+@pytest.mark.asyncio
+async def test_internal_error_reports_outward_as_failure(db_path, hook):
     t = store.create_task("goal", repo="r")
-    orchestrator._park_on_error(t["id"])
+    await orchestrator._fail_on_error(t["id"], RuntimeError("boom"))
     (url, payload), = hook.calls
-    assert payload["event"] == "task_parked"
+    assert payload["event"] == "task_failed"
     assert "internal error" in payload["reason"]
 
 
-def test_a_terminal_task_parks_nothing_and_says_nothing(db_path, hook):
+@pytest.mark.asyncio
+async def test_a_terminal_task_fails_nothing_and_says_nothing(db_path, hook):
     t = store.create_task("goal", repo="r", status="done")
-    orchestrator._park_on_error(t["id"])
+    await orchestrator._fail_on_error(t["id"])
     assert hook.calls == []
 
 
 @pytest.mark.asyncio
-async def test_budget_park_reports_the_cap_that_tripped(db_path, hook, monkeypatch):
+async def test_budget_failure_reports_the_cap_that_tripped(db_path, hook, monkeypatch):
     t = store.create_task("goal", repo="r")
     usage.record_run(t["id"], "engineer", "m", {
         "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
@@ -139,7 +141,8 @@ async def test_budget_park_reports_the_cap_that_tripped(db_path, hook, monkeypat
     monkeypatch.setattr("core.config.get_config",
                         lambda k, d=None: {"task_budget_usd": 5.0}.get(k, d))
     decision, bg = await orchestrator.handle_event(t["id"], "worker_finished")
-    assert decision.action == "ask_human"
+    assert decision.action == "fail"
+    assert "task budget" in decision.reason
     (url, payload), = hook.calls
-    assert payload["event"] == "task_parked"
+    assert payload["event"] == "task_failed"
     assert "task budget" in payload["reason"]

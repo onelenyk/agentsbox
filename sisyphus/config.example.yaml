@@ -62,8 +62,13 @@ sandbox:
 default_model: deepseek          # model for the seeded default runner
 max_concurrent_workers: 2        # global worker cap
 max_review_loops: 3              # engineer ↔ reviewer rounds before giving up
+max_worker_runs_per_task: 12     # total worker starts before a task fails
+verify:
+  check_retries: 1               # rerun a failed check once (flaky tests)
 task_budget_usd: 5.0             # per-task spend cap
 daily_budget_usd: 10.0           # unset = $10/day; an explicit 0 turns it off
+task_token_budget: 500000        # per-task token cap (covers zero-cost providers)
+daily_token_budget: 2000000      # daily token cap
 autopilot_tick_seconds: 30       # how often schedules are checked
 log_level: info
 

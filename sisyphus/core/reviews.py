@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 _MARKER_PAT = re.compile(r"^Review-of-MR:\s*(\S+)\s*$", re.MULTILINE)
 _ORIGIN_PAT = re.compile(r"^Origin-task:\s*(\S+)\s*$", re.MULTILINE)
+_HEAD_PAT = re.compile(r"^Head commit:\s*(\S+)\s*$", re.MULTILINE)
 
 
 def find_review_task(mr: dict) -> Optional[dict]:
@@ -47,6 +48,7 @@ def ensure_review_task(mr: dict) -> Optional[dict]:
         f"Baseline commit: {rng['base']}\n" if rng.get("base")
         else "Baseline commit: could not be resolved — say so rather than guessing one.\n"
     )
+    head_line = f"Head commit: {rng['head']}\n" if rng.get("head") else ""
 
     # Run the repo's own check before the reviewer is asked anything, so the
     # verdict it must account for is already on the record and was produced by
@@ -85,6 +87,7 @@ def ensure_review_task(mr: dict) -> Optional[dict]:
         f"Source branch: {mr.get('source_branch', '?')}\n"
         f"Target branch: {mr.get('target_branch', '?')}\n"
         f"{base_line}"
+        f"{head_line}"
         f"{origin_block}"
         f"Any git command you run yourself must compare against that baseline "
         f"commit, never HEAD~1 — HEAD~1 is only the previous commit on this "
@@ -124,7 +127,10 @@ def parse_review_marker(goal: str) -> Optional[dict]:
     if not m:
         return None
     o = _ORIGIN_PAT.search(goal)
-    return {"mr_id": m.group(1).strip(), "origin_task": o.group(1).strip() if o else ""}
+    h = _HEAD_PAT.search(goal)
+    return {"mr_id": m.group(1).strip(),
+            "origin_task": o.group(1).strip() if o else "",
+            "head": h.group(1).strip() if h else ""}
 
 
 def record_review_death(goal: str, reason: str) -> None:
@@ -138,7 +144,7 @@ def record_review_death(goal: str, reason: str) -> None:
     if marker["mr_id"]:
         try:
             from . import mergerequests
-            mergerequests.set_review_status(marker["mr_id"], "died")
+            mergerequests.set_review_status(marker["mr_id"], "died", head=marker.get("head") or None)
         except Exception:  # noqa: BLE001 — the origin note must still be sent
             logger.exception("could not record review death for %s", marker["mr_id"])
     if marker["origin_task"]:

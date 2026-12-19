@@ -164,19 +164,12 @@ class TestScaffoldingStaysOutOfCommits:
         one `git add -A` away from a user's repo."""
         s = project["session"]
         _engineer_writes_code(project["worktree"])
-        for junk in ("opencode.json", ".claude", ".sisyphus"):
-            p = os.path.join(project["worktree"], junk)
-            if junk.startswith("."):
-                os.makedirs(p, exist_ok=True)
-                with open(os.path.join(p, "state.json"), "w") as fh:
-                    fh.write("{}")
-            else:
-                with open(p, "w") as fh:
-                    fh.write("{}")
+        p = os.path.join(project["worktree"], ".sisyphus")
+        os.makedirs(p, exist_ok=True)
+        with open(os.path.join(p, "state.json"), "w") as fh:
+            fh.write("{}")
 
         res = agent_mcp.TOOLS["commit"][2](s, message="feat: add multiply")
         assert res.get("ok"), res
         files = _git(project["bare"], "show", "--name-only", "--format=", res["sha"]).stdout
-        assert "calc.py" in files
-        for junk in ("opencode.json", ".claude", ".sisyphus"):
-            assert junk not in files, f"{junk} was committed into the user's repo"
+        assert "calc.py" in files and ".sisyphus" not in files

@@ -182,7 +182,7 @@ async def delete_repo(name: str):
 class AddRunner(BaseModel):
     name: str
     binary: str
-    type: str = "opencode"
+    type: str = "omp"
     model: str = ""
     api_key_env: str = ""
     base_url: str = ""

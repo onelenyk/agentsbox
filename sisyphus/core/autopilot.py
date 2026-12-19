@@ -433,12 +433,31 @@ def _make_title(ap: dict, context: Optional[dict] = None) -> Optional[str]:
     return title
 
 
+def _blocked_by_limits(agent_name: str) -> bool:
+    """True when every configured runner for the needed classes is at a limit
+    or cooling down after a provider fault. No runner rows at all (a minimal
+    test install) is not an outage — those tasks fail visibly elsewhere."""
+    from core import model_classes
+    names = [agent_name] if agent_name else ["orchestrator", "engineer"]
+    for name in names:
+        choice = model_classes.choose(name)
+        if choice.runner is None and choice.skipped:
+            return True
+    return False
+
+
 def fire(ap: dict, context: Optional[dict] = None) -> Optional[str]:
     """Create a task from the autopilot and wake the orchestrator. Returns the
-    task id, or None if skipped (previous run still in flight)."""
+    task id, or None if skipped (previous run still in flight or providers are
+    parked at their limits)."""
     context = context or {}
     from core import store
     from core.orchestrator import emit
+
+    if _blocked_by_limits(ap.get("agent") or ""):
+        logger.info("autopilot %s: skip — no usable runner (limits/cooldown)",
+                    ap["name"])
+        return None
 
     if ap.get("skip_if_running") and ap.get("last_task_id"):
         prev = store.get_task(ap["last_task_id"])

@@ -60,6 +60,18 @@ class TestEngineerResultNeedsReview:
         assert "engineer delivered an MR" in decision.why
 
     @pytest.mark.asyncio
+    async def test_committed_result_without_mr_spawns_engineer(self, db_path):
+        task = store.create_task("fix something", repo="sisyphus")
+        store.post_message(task["id"], "engineer", kind="commit", text="fix: x (abc1234)")
+        store.post_message(task["id"], "engineer", kind="result", text="done: added fix")
+
+        decision, _ = await handle_event(task["id"], "worker_finished",
+                                         decide_fn=_make_failing_decider())
+        assert decision.action == "spawn_worker" and decision.role == "engineer"
+        assert "open_mr" in decision.instruction
+        assert decision.why == "rule: committed work has no merge request"
+
+    @pytest.mark.asyncio
     async def test_engineer_result_without_mr_asks_model(self, db_path):
         """Engineer result but no MR → ask the model."""
         task = store.create_task("fix something", repo="sisyphus")
@@ -143,8 +155,8 @@ class TestReviewerApproved:
         assert "reviewer approved and the check passed" in decision.why
 
     @pytest.mark.asyncio
-    async def test_reviewer_approved_but_check_failed_asks_model(self, db_path):
-        """Reviewer approved but check failed → ask the model."""
+    async def test_reviewer_approved_but_check_failed_spawns_one_engineer_retry(self, db_path):
+        """A failed daemon check deterministically asks the engineer to fix it."""
         task = store.create_task("fix something", repo="sisyphus")
         task_id = task["id"]
 
@@ -165,14 +177,36 @@ class TestReviewerApproved:
         # Post a reviewer approval.
         store.post_message(task_id, "reviewer", kind="result", text="APPROVED: looks good")
 
-        # The pass should ask the model (check failed).
         called = []
         async def tracking_decider(t, thread_text):
             called.append(True)
             return Decision(action="done", why="model decided")
 
-        decision, _ = await handle_event(task_id, "worker_finished", decide_fn=tracking_decider)
-        assert called, "Model should have been called"
+        decision, bg = await handle_event(task_id, "worker_finished", decide_fn=tracking_decider)
+        assert not called, "the check failure is a deterministic rule, not a model call"
+        assert decision.action == "spawn_worker" and decision.role == "engineer"
+        assert "failing check" in (decision.instruction or "")
+        assert bg is not None
+        bg.cancel()
+
+    @pytest.mark.asyncio
+    async def test_failed_check_after_one_engineer_retry_fails_the_task(self, db_path):
+        """The second pass on the same failed check head stops instead of looping."""
+        task = store.create_task("fix something", repo="sisyphus")
+        task_id = task["id"]
+        mr = mergerequests.create_mr(
+            task_id=task_id, repo="sisyphus", source_branch="sisyphus/test",
+            target_branch="main", source_path="/tmp/repo", bare_path="/tmp/bare")
+        mergerequests.set_check_result(mr["id"], status="failed", output="3 failed")
+        store.post_message(task_id, "system", kind="worker_started",
+                           text="spawning engineer: Fix the failing check on current head")
+        store.post_message(task_id, "system", kind="worker_finished",
+                           text="engineer finished")
+        decision, _ = await handle_event(task_id, "worker_finished",
+                                         decide_fn=_make_failing_decider())
+        assert decision.action == "fail"
+        assert "check failed" in decision.reason
+        assert store.get_task(task_id)["status"] == "failed"
 
     @pytest.mark.asyncio
     async def test_newer_engineer_commit_asks_model(self, db_path):
@@ -730,6 +764,28 @@ class TestDoneRequiresDelivery:
 
         assert decision.action == "done"
         assert "reviewer approved and the check passed" in decision.why
+
+    @pytest.mark.asyncio
+    async def test_merged_mr_is_done_even_while_review_task_still_running(self, db_path, monkeypatch):
+        """A late mr-reviewer task must not hold the origin active after merge."""
+        task = store.create_task("fix something", repo="acme")
+        task_id = task["id"]
+        mr = mergerequests.create_mr(
+            task_id=task_id, repo="acme", source_branch="sisyphus/test",
+            target_branch="main", source_path="/tmp/repo", bare_path="/tmp/bare")
+        mergerequests.set_review_status(mr["id"], review_status="approved")
+        mergerequests.set_check_result(mr["id"], status="passed", command="pytest -q")
+        mergerequests.set_status(mr["id"], "merged")
+        store.post_message(task_id, "reviewer", kind="result", text="APPROVED: looks good")
+        store.create_task(
+            f"Review-of-MR: {mr['id']}\nOrigin-task: {task_id}\n\nReview this MR.",
+            repo="acme", agent="mr-reviewer")
+        monkeypatch.setattr("core.repos.get_repo",
+                            lambda name: {"name": name, "auto_merge": True})
+
+        decision, _ = await handle_event(task_id, "external",
+                                         decide_fn=_make_failing_decider())
+        assert decision.action == "done"
 
     @pytest.mark.asyncio
     async def test_no_auto_merge_still_done_with_open_mr(self, db_path):

@@ -83,18 +83,24 @@ def run_check(mr: dict, timeout: int = DEFAULT_TIMEOUT) -> dict:
                     "output": str(e)[:OUTPUT_TAIL], "duration_ms": _ms(started),
                     "reason": "setup hook failed"}
 
-        try:
-            proc = subprocess.run(cmd, shell=True, cwd=wt, env=check_env(),
-                                  capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return {"ran": True, "ok": False, "exit_code": None, "command": cmd,
-                    "output": f"check exceeded {timeout}s and was killed",
-                    "duration_ms": _ms(started), "reason": "timeout"}
-
-        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-        return {"ran": True, "ok": proc.returncode == 0, "exit_code": proc.returncode,
-                "command": cmd, "output": out[-OUTPUT_TAIL:],
-                "duration_ms": _ms(started), "reason": ""}
+        from .config import get_config
+        retries = max(0, int(get_config("verify.check_retries", 1) or 0))
+        res = {}
+        for _attempt in range(retries + 1):
+            try:
+                proc = subprocess.run(cmd, shell=True, cwd=wt, env=check_env(),
+                                      capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return {"ran": True, "ok": False, "exit_code": None, "command": cmd,
+                        "output": f"check exceeded {timeout}s and was killed",
+                        "duration_ms": _ms(started), "reason": "timeout"}
+            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            res = {"ran": True, "ok": proc.returncode == 0, "exit_code": proc.returncode,
+                   "command": cmd, "output": out[-OUTPUT_TAIL:],
+                   "duration_ms": _ms(started), "reason": ""}
+            if res["ok"]:
+                break
+        return res
     finally:
         subprocess.run(["git", "-C", bare, "worktree", "remove", "--force", wt],
                        capture_output=True, text=True)

@@ -36,7 +36,7 @@ exactly one pass. The decision is one of:
 |---|---|
 | `spawn_worker(agent, instruction)` | run a worker agent (explorer/engineer/qa/reviewer/…) |
 | `spawn_task(subtasks)` | fan out — one child task per `{repo, goal}` |
-| `ask_human(question)` | park as `waiting` until a human replies |
+| `ask_human(question)` | fail fast — unattended runs never wait on a human |
 | `complete` | done — **only** after a reviewer approved (or all children done) |
 | `fail(reason)` | cannot proceed |
 | `note(text)` | record a thought, take another pass |
@@ -84,13 +84,21 @@ autopilot loop.
   restart.
 - **Timeouts** — total + idle (no output for N s) in the launcher.
 - **Concurrency cap** — `max_concurrent_workers` semaphore.
-- **Budget** — per-task and daily `$` caps park the task as `waiting` when hit; a
-  human reply resumes past it.
-- **Loop breakers** — consecutive-failure cap, pass budget, circuit breaker on a
-  repeated action, and an in-flight guard (no double-spawn).
+- **Budget** — per-task caps fail the task; daily caps pause it and the watchdog
+  resumes when the cap clears. `$` caps are paired with token caps for zero-cost
+  or honour-system providers.
+- **Loop breakers** — consecutive-failure cap, pass budget, `max_worker_runs_per_task`,
+  circuit breaker on a repeated action, and an in-flight guard (no double-spawn).
+- **Optional finish** — when an agent ends with a final omp reply instead of calling
+  `finish`/`approve`/`request_changes`, that reply is accepted through the same tool
+  path (verdicts still require an explicit APPROVED / CHANGES REQUESTED prefix).
+- **Check retry** — `verify.check_retries` (default 1) reruns a failed daemon check
+  once, so a flaky test cannot block a branch; timeouts are not retried.
+- **Review head binding** — review tasks pin the head commit they were created for;
+  a verdict on a moved branch or a closed/merged MR is not recorded or cross-posted.
 - **Preflight** — startup checks the DB + default runner binary; `/health` exposes
   `ready/degraded`.
-- **Never a silent stall** — any pass exception parks the task visibly.
+- **Never a silent stall** — any pass exception fails the task visibly.
 
 ## 6. Local Merge Requests
 
@@ -110,7 +118,8 @@ autopilot loop.
 
 - **schedule** — cron (via apscheduler) or interval; a tick loop fires due ones and
   advances `next_run`. Boot recomputes `next_run` from now (missed fires are
-  skipped, not replayed).
+  skipped, not replayed). A due automation is skipped while its runner class is at
+  a subscription limit or provider cooldown, so outages do not create doomed tasks.
 - **webhook** — an incoming `/api/v1/webhooks/{platform}` event matching a
   platform + optional event filter fires the autopilot.
 

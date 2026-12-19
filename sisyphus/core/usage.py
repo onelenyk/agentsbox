@@ -242,6 +242,26 @@ def _billed_clause() -> str:
     return f"provider NOT IN ({names})"
 
 
+def task_tokens(task_id: str) -> int:
+    conn = get_conn()
+    row = conn.execute("SELECT COALESCE(SUM(total_tokens),0) n FROM usage WHERE task_id = ?",
+                       (task_id,)).fetchone()
+    conn.close()
+    return int(row["n"])
+
+
+def today_tokens() -> int:
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT COALESCE(SUM(total_tokens),0) n FROM usage WHERE substr(created_at,1,10) = ?",
+        (today,),
+    ).fetchone()
+    conn.close()
+    return int(row["n"])
+
+
 def task_cost(task_id: str) -> float:
     """$ billed for a single task's runs — for the per-task budget guard.
     Subscription runs are left out: their cost is notional."""

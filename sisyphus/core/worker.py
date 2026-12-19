@@ -18,8 +18,7 @@ resolves the runner's type once per run and threads it through both.
 import asyncio
 import logging
 import os
-import sys
-from pathlib import Path
+import subprocess
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -28,34 +27,6 @@ from . import agents, sessions, store
 from .launcher import AgentResult, launch_agent
 from .repos import get_repo
 from .worktree import create_worktree, get_repo_name_from_url, init_bare_clone, set_access
-
-DAEMON_URL = os.environ.get("SISYPHUS_DAEMON_URL", "http://127.0.0.1:7677")
-_BRIDGE_SCRIPT = str(Path(__file__).resolve().parent.parent / "tools" / "agent_mcp_stdio.py")
-# The absolute interpreter path, not bare "python3" — bare "python3" resolves
-# via PATH inside opencode's spawned subprocess, which may silently differ
-# from the interpreter actually running this daemon (confirmed to matter: a
-# working spike used an absolute path, the bare-"python3" version produced
-# zero requests reaching the daemon across three full live worker runs).
-_PYTHON = sys.executable
-
-# The name of the agent/persona we ask opencode to run as (see
-# core.runner_profiles.write_mcp_config and spawn_worker's launch_agent call).
-# Ours, not borrowed from opencode's own built-ins — see that function's
-# docstring for why borrowing a built-in name (originally "build") turned out
-# not to be durable. opencode-only: Claude Code has no equivalent concept.
-_WORKER_AGENT = "sisyphus-worker"
-
-# The name of our MCP server entry (see core.runner_profiles.write_mcp_config
-# and _build_prompt). NOT "sisyphus" — confirmed live that this machine
-# already has an MCP server registered globally/per-project under the literal
-# name "sisyphus" (almost certainly this repo's own control-plane
-# mcp_server.py, set up for chat-based Sisyphus use outside of this worker
-# system entirely). When our per-task config also tried to claim that name,
-# the pre-existing one won: the model's real available-tools list showed
-# only the old control-plane's double-prefixed tools (sisyphus_sisyphus_*)
-# and none of ours — not a hallucination, a genuine name collision. A name
-# nothing else on this machine uses avoids it entirely.
-_MCP_SERVER_NAME = "sisyphus_agent"
 
 # How many times to (re)run the orchestrator agent for one decision before
 # giving up — a weak model occasionally ends its turn without calling a tool.
@@ -101,7 +72,6 @@ def _refresh_target_ref(bare: str, task_id: str, base: str):
     source is named but unreachable — the caller must then keep the clone
     (fail safe) and the warning here says so.
     """
-    import subprocess
     source, target = "", base
     merged = _merged_mr_source(task_id)
     if merged:
@@ -161,7 +131,6 @@ def _task_branch_ahead_of_target(bare: str, task_id: str) -> bool:
     reads as merged here and the clone is reclaimed. Every keep-decision is
     logged here, with its reason.
     """
-    import subprocess
     from .git_ops import task_branch
     task = store.get_task(task_id) or {}
     base = task.get("base_branch") or ""
@@ -235,7 +204,6 @@ def cleanup_task(task_id: str, deep: bool = False) -> None:
     because cleanup had eaten them)."""
     import glob
     import shutil
-    import subprocess
 
     ws = os.environ.get("WORKSPACE_ROOT", "/workspace")
     patterns = [
@@ -320,10 +288,16 @@ def _prepare_repo(task_id: str, repo_name: Optional[str]):
     if not repo:
         return None, None
     workspace_root = os.environ.get("WORKSPACE_ROOT", "/workspace")
-    resolved_name = get_repo_name_from_url(repo["source"])
+    source = repo["source"]
+    resolved_name = get_repo_name_from_url(source)
     bare_path = f"{workspace_root}/repos/{task_id}_{resolved_name}"
-    init_bare_clone(repo["source"], bare_path)
-    return bare_path, repo.get("branch", "main")
+    init_bare_clone(source, bare_path)
+    branch = repo.get("branch", "main")
+    if "://" not in source and not source.startswith("git@"):
+        subprocess.run(["git", "-C", bare_path, "fetch", "--no-tags", source,
+                        f"+{branch}:refs/heads/{branch}"],
+                       capture_output=True, text=True, timeout=60)
+    return bare_path, branch
 
 
 
@@ -338,52 +312,11 @@ def _pick_runner(agent: dict, prefer_next_runner: bool = False):
     one usable option, it falls back to that one; a pin stays pinned."""
     from . import model_classes
     choice = model_classes.choose(agent, skip=1 if prefer_next_runner else 0)
-    if choice.runner is None and choice.source == "class":
-        if prefer_next_runner:
-            # Skipping the first option left nothing usable, but the first one
-            # itself may still be — no alternative exists, use it (the
-            # orchestrator already said so on the thread).
-            choice = model_classes.choose(agent)
-            if choice.runner is not None:
-                return choice.runner_name, (choice.model or None), choice.provider
+    if choice.runner is None and prefer_next_runner:
+        choice = model_classes.choose(agent)
+    if choice.runner is None:
         raise model_classes.NoRunner(model_classes.class_of(agent), choice)
     return choice.runner_name, (choice.model or None), choice.provider
-
-
-def _effective_model(model_override: Optional[str], runner_name: Optional[str]) -> str:
-    """The model this run will actually use: the agent's override, else the
-    runner row's. opencode needs it written into the generated agent config —
-    a primary agent with no model hangs the CLI (see
-    core.runner_profiles.write_mcp_config)."""
-    if model_override:
-        return model_override
-    from .runners import resolve_runner
-    return (resolve_runner(runner_name or "") or {}).get("model") or ""
-
-
-def _write_runner_config(rtype: str, worktree_path: str, output_dir: str,
-                         token: str, model: str = "",
-                         binary: str = "") -> Optional[str]:
-    """Point *rtype*'s CLI at our stdio MCP bridge for this one run.
-
-    Returns a config path to hand back to the launcher, or None when the CLI
-    finds the config itself (opencode reads opencode.json from its cwd).
-    """
-    from . import runner_profiles
-    return runner_profiles.write_mcp_config(
-        rtype,
-        model=model,
-        worktree_path=worktree_path,
-        output_dir=output_dir,
-        server_name=_MCP_SERVER_NAME,
-        command=[_PYTHON, _BRIDGE_SCRIPT],
-        env={
-            "SISYPHUS_SESSION_TOKEN": token,
-            "SISYPHUS_DAEMON_URL": DAEMON_URL,
-        },
-        agent_name=_WORKER_AGENT,
-        binary=binary,
-    )
 
 
 def _workplace_section(repo: str, worktree: str, branch: str, base: str, source: str = "") -> str:
@@ -410,64 +343,32 @@ def _workplace_section(repo: str, worktree: str, branch: str, base: str, source:
 
 
 def _build_prompt(role_def: dict, goal: str, instruction: str, thread: str,
-                  prefix: str = f"{_MCP_SERVER_NAME}_", workplace: str = "") -> str:
-    # Name the tools explicitly, in the runner's own server-prefixed form
-    # (*prefix*, from core.runner_profiles.tool_prefix — opencode spells it
-    # `<server>_<tool>`, Claude Code `mcp__<server>__<tool>`) — a repo that
-    # itself contains Sisyphus's source (e.g. exploring this very project) can
-    # otherwise confuse the model into calling a similarly-named control-plane
-    # tool (mcp_server.py's sisyphus_get_card etc.) instead of the real agent
-    # tool. Naming them exactly, and warning it off anything else
-    # "sisyphus"-looking it may read in the code, removes the ambiguity.
-    tool_names = ", ".join(f"{prefix}{t}" for t in role_def["tools"])
+                  workplace: str = "") -> str:
+    tool_names = ", ".join(role_def["tools"])
     if "finish" in role_def["tools"]:
-        finish_tool = f"{prefix}finish"
-        finish_example = f'{finish_tool}(summary="Found 5 top-level directories: docs, sisyphus, ...")'
+        finish_tool = "finish"
+        finish_example = 'finish -j \'{"summary":"Found 5 top-level directories: ..."}\''
     else:
-        finish_tool = f"{prefix}approve or {prefix}request_changes"
-        finish_example = (
-            f'{prefix}approve(summary="LGTM, tests pass") — or '
-            f'{prefix}request_changes(reason="...") if it does not'
-        )
-    # A plain-text final reply is a live, confirmed failure mode: the model
-    # answers the question in chat and stops, never touching any tool, even
-    # with a "MANDATORY" section further down the prompt. Stating the rule
-    # BEFORE the persona/task (primacy) and with a concrete example call
-    # (models follow worked examples far more reliably than abstract "must
-    # call" language) is the fix being tried here; the original single
-    # end-of-prompt section alone was not enough to change the behavior.
+        finish_tool = "approve or request_changes"
+        finish_example = ('approve -j \'{"summary":"LGTM, tests pass"}\' — or '
+                          'request_changes -j \'{"reason":"..."}\' if it does not')
     return (
         "# How this run ends — read this first\n"
-        "Nobody reads your chat replies. This is not a conversation — it is "
-        "a tool-driven task. Whatever you type as a plain-text message is "
-        f"thrown away, not recorded, not seen by anyone. The ONLY way to "
-        f"report your result is to actually CALL the `{finish_tool}` tool — "
-        "the same way you'd call `read` or `bash`, as a real tool "
-        "invocation, not as text describing what you would call.\n"
-        f"Your very last action in this run, with no exceptions, looks like: "
-        f"{finish_example}\n"
-        "If your final action is a plain-text message instead of that tool "
-        "call, this run is recorded as FAILED — even if the text answer was "
-        "completely correct.\n\n"
+        "You are running inside omp. Your Sisyphus tools are shell commands run "
+        "through your bash tool with `<tool-name> -j '<json>'`, for example: "
+        f"{finish_example}. A plain-text reply is thrown away; do not describe "
+        f"a call, run it. Your very last action MUST be `{finish_tool}`; "
+        "otherwise this run is recorded as FAILED, even if the text was correct.\n\n"
         f"{role_def['persona']}\n\n"
         f"{workplace}"
         f"## Task goal\n{goal}\n\n"
         f"## Your instruction\n{instruction}\n\n"
         f"## Thread so far\n{thread}\n\n"
-        "## Reporting back — MANDATORY, NOT OPTIONAL\n"
-        f"You have EXACTLY these MCP tools available: {tool_names}. Use ONLY "
-        "these exact names — if you see any other tool or code that looks "
-        "'sisyphus'-related while exploring (e.g. a different MCP server or "
-        "script), ignore it; it is not yours to call.\n"
-        f"Call `{prefix}comment` at each milestone.\n"
-        f"Your task is NOT complete until you have actually CALLED "
-        f"`{finish_tool}` as a real tool invocation. Do not just describe or "
-        "plan to call it — invoke it. Writing your own result.json file, or "
-        "replying in chat, INSTEAD OF calling the tool is WRONG and will be "
-        "treated as a failed run, even if the content is correct. "
-        "The ONLY acceptable reason to skip the tool call is if invoking it "
-        "actually errors — not merely because replying in chat feels easier "
-        "or faster."
+        "## Reporting back — MANDATORY\n"
+        f"Your tools: {tool_names}. Use only these exact commands. Run "
+        "`comment -j '{\"text\":\"...\"}'` at milestones, commit with commit, "
+        f"and finish with `{finish_tool}`. Do not write result.json or stop "
+        "after a plain-text reply.\n"
     )
 
 
@@ -809,41 +710,12 @@ async def spawn_worker(
     output_dir = f"{os.environ.get('WORKSPACE_ROOT', '/workspace')}/runs/{task_id}/resources/{role}"
     os.makedirs(output_dir, exist_ok=True)
 
-    # Which CLI actually runs decides two things the prompt and config must
-    # agree on: where its MCP config lives, and how the model must spell our
-    # tool names. Resolve once, through the same chain the launcher uses.
     from . import runner_profiles
     from .runners import resolve_runner
     runner_row = resolve_runner(runner_name or "")
-    rtype = runner_profiles.normalize_type(runner_row)
-    # The run's own limits, resolved for the runner _pick_runner chose: row
-    # overrides win, else the type's defaults, else WORKER_* above. Only an
-    # EXPLICIT timeout/idle_timeout argument beats that.
     idle_default, total_default = runner_profiles.effective_timeouts(runner_row)
     idle_timeout = idle_timeout if idle_timeout is not None else idle_default
     timeout = timeout if timeout is not None else total_default
-    # Read what the checkout's own opencode config declares BEFORE the write
-    # below replaces the winning slot — then say it on the thread. A repo is
-    # added by a human who vouches for it, so its config is overridden rather
-    # than refused; overridden LOUDLY, because a silently neutralized config
-    # is indistinguishable from one that was honoured (docs/known-gaps.md).
-    declared = (runner_profiles.repo_declared_opencode(worktree_path)
-                if rtype == "opencode" else {"mcp": [], "plugin": [], "files": []})
-    mcp_config = _write_runner_config(rtype, worktree_path, output_dir, token,
-                                      model=_effective_model(model_override, runner_name),
-                                      binary=runner_row.get("binary", ""))
-    if declared["files"]:
-        bits = []
-        if declared["plugin"]:
-            bits.append(f"plugin list suppressed ({', '.join(declared['plugin'])})")
-        if declared["mcp"]:
-            bits.append(f"{len(declared['mcp'])} MCP server(s) disabled by name "
-                        f"({', '.join(declared['mcp'])})")
-        store.post_message(task_id, "system", kind="note",
-                           text=(f"[sandbox] this checkout carries its own opencode config "
-                                 f"({', '.join(declared['files'])}) — overridden: "
-                                 + ("; ".join(bits) if bits else "nothing it declared survives")))
-    prefix = runner_profiles.tool_prefix(rtype, _MCP_SERVER_NAME)
 
     workplace = ""
     if requested_repo:
@@ -856,7 +728,7 @@ async def spawn_worker(
             source=repo_row.get("source") or "")
     prompt = _build_prompt(role_def, task["goal"], instruction,
                            store.render_thread(task_id, for_prompt=True),
-                           prefix=prefix, workplace=workplace)
+                           workplace=workplace)
 
     agent_def = {"name": role, "opencode_config": {}}
     if device:
@@ -883,13 +755,9 @@ async def spawn_worker(
                 timeout=timeout, idle_timeout=idle_timeout,
                 step_id=f"{task_id}-{role}",
                 runner_name=runner_name,
-                # Our own agent, defined in the project config above — see
-                # core.runner_profiles.write_mcp_config for why a borrowed built-in
-                # name ("build") wasn't durable.
-                agent=_WORKER_AGENT,
                 model_override=model_override,
                 cancel_event=cancel_event,
-                mcp_config=mcp_config,
+                tool_session=sessions.resolve(token),
                 # So the UI can tell a worker that is thinking from one that
                 # has died. The thread stays empty either way.
                 on_output=lambda: sessions.note_output(task_id),
@@ -898,10 +766,19 @@ async def spawn_worker(
         cancellation.unregister(task_id, role)
 
     from .usage import record_run
-    record_run(task_id, role, result.model, result.usage, result.duration_ms,
-               provider=provider)
+    usage = result.usage or {}
+    actual_provider = usage.get("provider") or provider
+    record_run(task_id, role, usage.get("model") or result.model, usage,
+               result.duration_ms, provider=actual_provider)
     from . import limits
     limits.observe_run(provider, result.raw_stdout)
+
+    # An agent may finish its work and answer in its final message without
+    # calling finish()/approve()/request_changes() — omp RPC hands us that
+    # final text. Record it through the same tool path (so state, MR verdicts
+    # and events stay identical) instead of declaring a completed run lost.
+    if sessions.resolve(token) is not None and _accept_final_reply(role, result, token):
+        return
 
     # If the worker never called finish()/approve()/request_changes(), its
     # session is still active — that's the crash/timeout fallback signal.
@@ -917,6 +794,39 @@ async def spawn_worker(
         emit(task_id, "worker_finished")
 
 
+def _accept_final_reply(role: str, result, token: str) -> bool:
+    """Treat a completed run's final assistant message as its result when the
+    agent forgot to call finish/approve/request_changes. Only a real model run
+    with non-empty text qualifies; a reviewer must lead with a verdict."""
+    text = (getattr(result, "summary", "") or "").strip()
+    if getattr(result, "status", "") != "completed" or not text:
+        return False
+    if not ((getattr(result, "usage", None) or {}).get("steps") or 0):
+        return False
+    from web import agent_mcp
+    session = sessions.resolve(token)
+    if session is None:
+        return False
+    if "review" in (role or "").lower():
+        head = text.lstrip().upper()
+        if head.startswith("APPROVED"):
+            body = text.lstrip()[len("APPROVED"):].lstrip(" :—-") or text
+            out = agent_mcp.call_tool(session, "approve", {"summary": body})
+        elif head.startswith("CHANGES REQUESTED"):
+            body = text.lstrip()[len("CHANGES REQUESTED"):].lstrip(" :—-") or text
+            out = agent_mcp.call_tool(session, "request_changes", {"reason": body})
+        else:
+            return False
+    else:
+        out = agent_mcp.call_tool(session, "finish", {"summary": text})
+    if not isinstance(out, dict) or "error" in out:
+        return False
+    if agent_mcp.on_worker_finished is None:
+        from .orchestrator import emit
+        emit(session["task_id"], "worker_finished")
+    return True
+
+
 def _set_aside_note(provider: str, result) -> str:
     """Set the provider aside if the run never reached its model, and say so
     in the thread — the next run then goes to the next option in the class."""
@@ -929,7 +839,7 @@ def _set_aside_note(provider: str, result) -> str:
     until = limits.cooldown(provider, fault)
     if not until:
         return ""
-    return (f" The {provider} runner is set aside until {until:%H:%M} UTC: its run "
+    return (f" The {provider} provider is set aside until {until:%H:%M} UTC: its run "
             f"never reached the model. The next run goes to the next option in the "
             f"agent's class.")
 
@@ -942,33 +852,29 @@ def _repo_branch(repo_name) -> str:
 
 
 def _build_decider_prompt(agent: dict, thread_text: str, roster: list,
-                          prefix: str = f"{_MCP_SERVER_NAME}_", read_only: bool = False,
-                          repo: str = "", base: str = "") -> str:
+                          read_only: bool = False, repo: str = "", base: str = "") -> str:
     """Prompt for the orchestrator agent: read the thread, call exactly one
     decision tool. The persona (decision doctrine) comes from the agent row;
-    *roster* is the exact set of worker agents it may spawn (so it can't invent
-    an agent name that doesn't exist — a real hallucination we hit in testing).
-    *prefix* is the runner's MCP tool-naming convention (see _build_prompt).
+    *roster* is the exact set of worker agents it may spawn.
     *read_only* removes engineer from the available agents."""
+    prefix = ""
     # Filter out engineer for read-only repos
     if read_only:
         roster = [a for a in roster if a != "engineer"]
 
     tools = ", ".join(prefix + t for t in agent["tools"] if t.startswith("decide_"))
     names = ", ".join(roster) or "explorer, reviewer"
+    example_agent = roster[0] if roster else "explorer"
 
     prompt = (
         "# How this run ends — read this first\n"
-        "You are an orchestrator. Read the task thread below and choose EXACTLY "
-        f"ONE next action by CALLING one of these tools: {tools}. Call it as a "
-        "real tool invocation (like `read` or `bash`), not as text describing it. "
-        "Make exactly one call, then stop. A plain-text reply does nothing.\n"
-        "IMPORTANT: the tool call only RECORDS your decision — it is executed "
-        "AFTER this session ends. You will never see its effects (no worker "
-        "output, no thread changes) inside this session; the absence of visible "
-        "results does NOT mean the action failed, and calling decide_* again "
-        "will be rejected. One call, then end your turn.\n\n"
-        f"When you call decide_spawn_worker, the `agent` argument MUST be one of "
+        "You are running inside omp. Your decision tools are shell commands run "
+        "through your bash tool with `<tool-name> -j '<json>'`. Read the thread, "
+        f"then run EXACTLY ONE of {tools} as a bash command, for example: "
+        f'`decide_spawn_worker -j \'{{"agent":"{example_agent}","instruction":"...","why":"..."}}\'`. '
+        "A plain-text reply does nothing. The command only RECORDS the decision — "
+        "it runs after this session ends; do not call it again or look for its effects.\n\n"
+        f"When you run decide_spawn_worker, the `agent` argument MUST be one of "
         f"these EXACT names — do not invent any other: {names}.\n\n"
         f"{agent['persona']}\n\n"
     )
@@ -1012,14 +918,6 @@ async def spawn_decider(task_id: str, agent_name: str, thread_text: str,
     output_dir = f"{ws}/runs/{task_id}/resources/orchestrator"
     os.makedirs(output_dir, exist_ok=True)
 
-    from . import runner_profiles
-    from .runners import resolve_runner
-    runner_row = resolve_runner(runner_name or "")
-    rtype = runner_profiles.normalize_type(runner_row)
-    mcp_config = _write_runner_config(rtype, scratch, output_dir, token,
-                                      model=_effective_model(model_override, runner_name),
-                                      binary=runner_row.get("binary", ""))
-
     roster = [a["name"] for a in agents.list_agents(kind="worker") if a.get("enabled", 1)]
 
     # Check if task's repo is read-only
@@ -1032,7 +930,6 @@ async def spawn_decider(task_id: str, agent_name: str, thread_text: str,
 
     prompt = _build_decider_prompt(
         agent, thread_text, roster,
-        prefix=runner_profiles.tool_prefix(rtype, _MCP_SERVER_NAME),
         read_only=read_only,
         repo=repo_name or "",
         base=(task.get("base_branch") if task else "") or _repo_branch(repo_name),
@@ -1048,12 +945,15 @@ async def spawn_decider(task_id: str, agent_name: str, thread_text: str,
         result = await launch_agent(
             agent_def, prompt, scratch, output_dir,
             timeout=timeout, idle_timeout=idle_timeout, step_id=f"{task_id}-orchestrator",
-            runner_name=runner_name, agent=_WORKER_AGENT,
-            model_override=model_override, mcp_config=mcp_config,
+            runner_name=runner_name,
+            model_override=model_override,
+            tool_session=sessions.resolve(token),
             on_output=lambda: sessions.note_output(task_id),
         )
-        record_run(task_id, agent_name, result.model, result.usage, result.duration_ms,
-                   provider=provider)
+        usage = result.usage or {}
+        record_run(task_id, agent_name, usage.get("model") or result.model,
+                   usage, result.duration_ms,
+                   provider=usage.get("provider") or provider)
         from . import limits
         limits.observe_run(provider, result.raw_stdout)
         session = sessions.resolve(token)

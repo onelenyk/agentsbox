@@ -143,17 +143,6 @@ async def startup():
                 f"${_task_cap:.2f}" if _task_cap > 0 else "OFF",
                 f"${_daily_cap:.2f}" if _daily_cap > 0 else "OFF (explicit 0 in config)")
 
-    # Name the active spend caps once, loudly — a cap someone believes is on
-    # while config says otherwise is how a quiet $100 night happens.
-    from core.config import get_config
-    from core.orchestrator import DEFAULT_DAILY_BUDGET_USD
-    _task_cap = float(get_config("task_budget_usd", 0) or 0)
-    _raw_daily = get_config("daily_budget_usd", DEFAULT_DAILY_BUDGET_USD)
-    _daily_cap = float(0 if _raw_daily is None else _raw_daily)
-    logger.info("budgets: per-task %s · daily %s",
-                f"${_task_cap:.2f}" if _task_cap > 0 else "OFF",
-                f"${_daily_cap:.2f}" if _daily_cap > 0 else "OFF (explicit 0 in config)")
-
     from core import lifecycle
     lifecycle.start_loop(orchestrator.dispatch_forever(), "dispatcher")
     # reconcile_on_boot only covers the restart. Keep guarding at runtime, so a
@@ -1116,7 +1105,7 @@ def _runner_error(message: str):
     return resp
 
 
-RUNNER_LABELS = {"opencode": "opencode", "claude-cli": "Claude Code"}
+RUNNER_LABELS = {"opencode": "opencode", "claude-cli": "Claude Code", "omp": "omp"}
 
 
 def _runner_kinds() -> list:
@@ -1137,7 +1126,7 @@ def _runner_kinds() -> list:
 def _runner_form(request: Request, runner: Optional[dict]):
     kinds = _runner_kinds()
     if runner:
-        selected = runner.get("type") or "opencode"
+        selected = runner.get("type") or "omp"
     else:
         selected = next((k["id"] for k in kinds if k["path"]), kinds[0]["id"])
     return _tmpl().TemplateResponse(request, "runner_form.html",
@@ -1150,16 +1139,16 @@ async def runners_new_form(request: Request):
 
 
 @router.get("/api/runners/form-body", response_class=HTMLResponse)
-async def runners_form_body(request: Request, type: str = "opencode", runner_id: str = ""):
+async def runners_form_body(request: Request, type: str = "omp", runner_id: str = ""):
     """The part of the runner form that depends on the runner type: its own
     sign-in, the models it accepts, and how a key would reach it."""
     from core import keychain, runner_catalog, runner_profiles
     from core.runner_detect import KNOWN, resolve
     from core.runners import RUNNER_TYPES, auth_mode, get_runner, list_runners
 
-    rtype = type if type in RUNNER_TYPES else "opencode"
+    rtype = type if type in RUNNER_TYPES else "omp"
     runner = get_runner(runner_id) if runner_id else None
-    same = bool(runner and (runner.get("type") or "opencode") == rtype)
+    same = bool(runner and (runner.get("type") or "omp") == rtype)
     binary = runner["binary"] if same else {t: b for b, t in KNOWN.items()}.get(rtype, rtype)
     resolved = resolve(binary) or ""
 
@@ -1181,7 +1170,11 @@ async def runners_form_body(request: Request, type: str = "opencode", runner_id:
     listed = model if runner_catalog.find(groups, model) else ""
     mode = auth_mode(runner) if same else "login"
     has_key = bool(same and mode == "key" and await asyncio.to_thread(keychain.read, runner["id"]))
-    if rtype == "claude-cli":
+    if rtype == "omp":
+        key_hint = "Optional API key exported to omp in the variable you name."
+        default_label = "omp's configured model"
+        placeholder = "provider/model"
+    elif rtype == "claude-cli":
         key_hint = "Handed to Claude Code as ANTHROPIC_API_KEY — billed to that key, not your subscription."
         default_label = "Claude Code's own setting"
         placeholder = "claude-sonnet-5"
@@ -1286,7 +1279,7 @@ def _seconds_field(value: str, label: str):
 
 
 @router.post("/api/runners")
-async def runners_add(name: str = Form(...), binary: str = Form(...), type: str = Form("opencode"),
+async def runners_add(name: str = Form(...), binary: str = Form(...), type: str = Form("omp"),
                        model: str = Form(""), model_custom: str = Form(""), api_key_env: str = Form(""),
                        base_url: str = Form(""), auth_mode: str = Form(""), api_key: str = Form(""),
                        idle_timeout: str = Form(""), timeout: str = Form("")):
@@ -1350,7 +1343,7 @@ async def runners_edit(runner_id: str, name: str = Form(""), binary: str = Form(
     try:
         fields["idle_timeout"] = _seconds_field(idle_timeout, "Idle timeout")
         fields["timeout"] = _seconds_field(timeout, "Total timeout")
-        mode, key_env, key = _runner_auth(type or current.get("type") or "opencode", model,
+        mode, key_env, key = _runner_auth(type or current.get("type") or "omp", model,
                                           auth_mode, api_key, api_key_env, runner_id)
         fields["auth_mode"], fields["api_key_env"] = mode, key_env
         if key:
@@ -1713,6 +1706,7 @@ def _enrich_now_card(t, mr, status):
 _PAUSED_BECAUSE = {
     "closed": ("Sisyphus was closed", "resumes when Sisyphus opens"),
     "limits": ("subscription limits", "resumes when a window resets"),
+    "budget": ("daily budget", "resumes when the budget resets"),
     "stopped": ("you stopped it", ""),
 }
 

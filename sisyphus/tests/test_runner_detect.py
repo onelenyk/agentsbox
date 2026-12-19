@@ -38,10 +38,9 @@ def test_resolve_missing_returns_none(monkeypatch):
 
 def test_detect_lists_found(monkeypatch):
     monkeypatch.setattr(runner_detect, "resolve",
-                        lambda b: "/opt/opencode" if b == "opencode" else None)
+                        lambda b: "/opt/omp" if b == "omp" else None)
     found = runner_detect.detect()
-    assert found == [{"name": "opencode", "type": "opencode",
-                      "binary": "opencode", "path": "/opt/opencode"}]
+    assert found == [{"name": "omp", "type": "omp", "binary": "omp", "path": "/opt/omp"}]
 
 
 class TestPathWithInstallDirs:

@@ -21,8 +21,8 @@ def _iso(delta_minutes):
 
 @pytest.fixture
 def two_runners(db_path):
-    claude = add_runner("claude", "/bin/true", runner_type="claude-cli")
-    oc = add_runner("oc", "/bin/true", runner_type="opencode",
+    claude = add_runner("claude", "/bin/true", runner_type="omp", model="claude/haiku")
+    oc = add_runner("oc", "/bin/true", runner_type="omp",
                     model="opencode-go/deepseek-v4-flash")
     return claude, oc
 
@@ -88,6 +88,17 @@ class TestChoose:
     def test_an_empty_class_uses_the_default_runner(self, two_runners):
         c = model_classes.choose("engineer")
         assert c.source == "default" and c.runner is not None
+
+    def test_default_and_pinned_runner_obey_cooldown(self, two_runners):
+        from core.runners import get_default_runner
+        default = get_default_runner()
+        provider = limits.provider_of(default)
+        limits.cooldown(provider, "401")
+        c = model_classes.choose("engineer")
+        assert c.runner is None and c.source == "default"
+        assert "set aside" in c.skipped[0][1]
+        limits.record(provider, "cooldown", 100, _iso(-1), "rejected")
+        assert model_classes.choose("engineer").runner_name == default["name"]
 
     def test_the_first_option_with_room_wins(self, two_runners):
         claude, oc = two_runners
@@ -230,23 +241,20 @@ class TestRunnersPage:
         from web.app import app
         claude, oc = two_runners
         groups = {
-            "opencode": [
+            "omp": [
                 {"id": "deepseek", "label": "DeepSeek", "models": [
                     {"id": "deepseek/deepseek-flash", "name": "DeepSeek Flash", "ctx": "1M", "price": "$0.1 / $0.2"}]},
                 {"id": "opencode-go", "label": "OpenCode Go", "models": [
                     {"id": "opencode-go/deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash", "ctx": "", "price": ""}]},
             ],
-            "claude-cli": [{"id": "alias", "label": "Latest", "models": [
-                {"id": "opus", "name": "opus", "ctx": "", "price": ""}]}],
         }
         monkeypatch.setattr(runner_catalog, "models", lambda rtype, binary: groups.get(rtype, []))
         monkeypatch.setattr(runner_catalog, "login_status", lambda rtype, binary: (
-            {"ok": True, "providers": ["deepseek", "opencode-go"]} if rtype == "opencode" else {"ok": True}))
+            {"ok": True, "providers": ["deepseek", "opencode-go"]} if rtype == "omp" else {"ok": True}))
         limits.record("opencode-go", "week", 100, _iso(600), "rejected")
         model_classes.add("worker", oc["id"], "deepseek/deepseek-flash")
 
-        found = {a["provider"]: a for a in model_classes.accounts()
-                 if a["runner_id"] in (oc["id"], claude["id"])}
+        found = {a["provider"]: a for a in model_classes.accounts() if a["runner_id"] == oc["id"]}
         assert found["deepseek"]["used_by"] == ["worker #1"]
         assert found["deepseek"]["n_models"] == 1 and found["deepseek"]["state"] == "ready"
         assert found["opencode-go"]["state"] == "limit"
@@ -294,7 +302,7 @@ class TestRunnersPage:
                       {"id": f"{p}/m2", "name": "M2", "ctx": "", "price": ""}]}
                   for p in ("opencode-go", "deepseek", "openrouter")]
         monkeypatch.setattr(runner_catalog, "models",
-                            lambda rtype, binary: groups if rtype == "opencode" else [])
+                            lambda rtype, binary: groups if rtype == "omp" else [])
         monkeypatch.setattr(runner_catalog, "login_status", lambda rtype, binary: {"ok": True})
         model_classes.add("worker", oc["id"], "opencode-go/m2")
 

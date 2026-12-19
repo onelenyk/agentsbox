@@ -11,10 +11,7 @@ import shutil
 from pathlib import Path
 
 # CLI runners Sisyphus knows how to drive: binary name -> runner type.
-KNOWN = {
-    "opencode": "opencode",
-    "claude": "claude-cli",
-}
+KNOWN = {"omp": "omp"}
 
 # Common install dirs beyond PATH: curl installers, npm/pnpm/bun/homebrew globals.
 _EXTRA_DIRS = [

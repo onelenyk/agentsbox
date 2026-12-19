@@ -189,6 +189,32 @@ class TestBlocksAnnounceOnce:
         assert mergerequests.get_mr(mr["id"])["status"] == "merged"
 
 
+class TestMergeWakesTheTask:
+    def test_merge_records_an_external_event_for_the_origin_task(
+            self, db_path, tmp_path, monkeypatch, no_auto_trigger):
+        mr, real = _auto_mr(tmp_path, monkeypatch)
+        _approved_passed(mr["id"])
+        events = []
+        monkeypatch.setattr("core.orchestrator.emit",
+                            lambda task_id, kind: events.append((task_id, kind)))
+        assert mergerequests.try_auto_merge(mergerequests.get_mr(mr["id"]))
+        assert events == [(mr["task_id"], "external")]
+
+
+class TestBlockedMergeWakesTheTask:
+    def test_dirty_checkout_wakes_origin_task_once_per_block(
+            self, db_path, tmp_path, monkeypatch, no_auto_trigger):
+        mr, real = _auto_mr(tmp_path, monkeypatch, dirty=True)
+        _approved_passed(mr["id"])
+        events = []
+        monkeypatch.setattr("core.orchestrator.emit",
+                            lambda task_id, kind: events.append((task_id, kind)))
+        assert mergerequests.try_auto_merge(mergerequests.get_mr(mr["id"])) is None
+        assert events == [(mr["task_id"], "external")]
+        assert mergerequests.try_auto_merge(mergerequests.get_mr(mr["id"])) is None
+        assert events == [(mr["task_id"], "external")]
+
+
 class TestRecordPointTriggers:
     """The daemon records a verdict or a check result and the MR should not
     wait up to the next sweep for its auto-merge attempt."""

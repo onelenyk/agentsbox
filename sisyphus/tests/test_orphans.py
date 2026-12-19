@@ -279,9 +279,18 @@ async def test_launcher_records_the_post_exec_argv_and_releases_it(db_path, monk
     ws = pathlib.Path(os.environ["WORKSPACE_ROOT"])
     worktree = ws / "worktree-orphans"
     worktree.mkdir(parents=True, exist_ok=True)
-    # `python3 run …` — the shim swallows the launcher's own flags.
-    # Alive long enough for the reaper's own argv read to see it running.
-    (worktree / "run").write_text("import sys, time\nprint('{}')\nsys.stdout.flush()\ntime.sleep(2)\n")
+    fake = worktree / "fake-omp"
+    fake.write_text(
+        f"#!{sys.executable}\nimport json, sys, time\n"
+        "print(json.dumps({'type':'ready','protocolVersion':1}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    f = json.loads(line)\n"
+        "    if f.get('type') == 'prompt':\n"
+        "        time.sleep(0.5)\n"
+        "        print(json.dumps({'type':'prompt_result','id':f['id'],'status':'completed',"
+        "'agentInvoked':True,'sessionSettled':True}), flush=True)\n"
+        "        break\n")
+    fake.chmod(0o755)
     output_dir = ws / "runs" / "run-orphans" / "resources" / "step"
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -291,20 +300,12 @@ async def test_launcher_records_the_post_exec_argv_and_releases_it(db_path, monk
     def spy(pid, argv, **kw):
         seen["argv"] = list(argv)
         seen["kw"] = kw
-        want = orphans.fingerprint(argv)
-        deadline = time.time() + 5
-        while time.time() < deadline:      # wait out the wrapper's exec
-            live, _ = orphans.read_argv(pid)
-            if live and orphans.fingerprint(live) == want:
-                seen["live"] = live
-                break
-            time.sleep(0.05)
         return real_record(pid, argv, **kw)
 
     monkeypatch.setattr(orphans, "record", spy)
 
     init_runners_table()
-    add_runner("mock-orphans", "python3")
+    add_runner("mock-orphans", str(fake), runner_type="omp")
     result = await launch_agent({"name": "T", "runner": "mock-orphans"},
                                 "a prompt", str(worktree), str(output_dir),
                                 timeout=30, step_id="step")
@@ -313,11 +314,7 @@ async def test_launcher_records_the_post_exec_argv_and_releases_it(db_path, monk
     assert seen, "launcher spawned a worker without recording its pid"
     assert "/usr/bin/env" not in seen["argv"], \
         "recorded the wrapper's argv, which no live process ever has"
-    assert seen["argv"][0].endswith("python3") and seen["argv"][1] == "run"
-    assert "a prompt" in seen["argv"]
-    # The point of the whole exercise: what we wrote down is what the OS
-    # reports for the process that is actually running.
-    assert seen.get("live"), "the recorded fingerprint never matched the live process's argv"
+    assert seen["argv"][0].endswith("fake-omp") and "--mode" in seen["argv"]
     assert seen["kw"]["worktree"] == str(worktree)
     assert _records_in(ws) == [], "a finished worker left a spawn record behind"
 

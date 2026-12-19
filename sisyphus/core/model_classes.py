@@ -121,6 +121,18 @@ def _label(runner: dict, model: str) -> str:
     return f"{runner['name']}/{model or runner.get('model') or 'default model'}"
 
 
+def _single(runner: dict, model: str, source: str) -> Choice:
+    from . import limits
+    provider = limits.provider_of(runner, model)
+    blocked = limits.blocked_until(provider)
+    if not blocked:
+        return Choice(runner, model, provider, source)
+    why = ("was set aside after a failed run" if limits.cooldown_until(provider)
+           else f"is at its {provider} limit")
+    return Choice(None, model=model, provider=provider, source=source,
+                  skipped=[(_label(runner, model), why)], until=blocked)
+
+
 def choose(agent_or_name, skip: int = 0) -> Choice:
     """The runner and model *agent* should run on right now.
 
@@ -138,14 +150,15 @@ def choose(agent_or_name, skip: int = 0) -> Choice:
     if agent.get("runner_id"):
         r = get_runner(agent["runner_id"])
         if r:
-            model = agent.get("model") or ""
-            return Choice(r, model, limits.provider_of(r, model), "pin")
+            return _single(r, agent.get("model") or "", "pin")
 
     options = get_class(class_of(agent))["options"]
     if not options:
         r = get_default_runner()
         model = agent.get("model") or ""
-        return Choice(r, model, limits.provider_of(r, model) if r else "", "default")
+        if not r:
+            return Choice(None, model=model, source="default")
+        return _single(r, model, "default")
 
     skipped, until, used = [], None, 0
     for opt in options:
@@ -296,7 +309,7 @@ def accounts(runners: Optional[list] = None) -> list:
     for r in runners:
         if not r.get("enabled", 1):
             continue
-        rtype = r.get("type") or "opencode"
+        rtype = r.get("type") or "omp"
         try:
             groups = runner_catalog.models(rtype, r.get("binary") or "")
         except Exception:  # noqa: BLE001

@@ -1102,6 +1102,53 @@ def test_own_reviewer_request_changes_reaches_the_tasks_open_mr(db_path):
     assert mergerequests.get_mr(mr["id"])["review_status"] == "changes_requested"
 
 
+def test_review_approval_is_pinned_to_the_marked_head(db_path):
+    """A review task carries the commit it was asked to review; a moving branch
+    must not silently turn that verdict into an approval of a newer commit."""
+    from core import mergerequests, sessions
+
+    origin = store.create_task("build feature H", repo="sisyphus", agent="engineer")
+    mr = mergerequests.create_mr(
+        task_id=origin["id"], repo="sisyphus",
+        source_branch="sisyphus/feat-h", target_branch="main",
+        title="Add feature H",
+    )
+    review = store.create_task(
+        f"Review-of-MR: {mr['id']}\nOrigin-task: {origin['id']}\n"
+        "Head commit: deadbeefcafe\n\nReview this MR.",
+        repo="sisyphus", agent="mr-reviewer",
+    )
+    sessions.clear()
+    token = sessions.mint(review["id"], "reviewer")
+    _call(_client(), token, "approve", {"summary": "clean"})
+    got = mergerequests.get_mr(mr["id"])
+    assert got["review_status"] == "approved"
+    assert got["review_head"] == "deadbeefcafe"
+
+
+def test_late_review_verdict_on_settled_mr_does_not_crosspost(db_path):
+    """A verdict that could not be recorded (MR already merged/closed) must
+    not post a CHANGES REQUESTED note that wakes the origin task."""
+    from core import mergerequests, sessions
+
+    origin = store.create_task("build feature L", repo="sisyphus", agent="engineer")
+    mr = mergerequests.create_mr(
+        task_id=origin["id"], repo="sisyphus",
+        source_branch="sisyphus/feat-l", target_branch="main",
+        title="Add feature L",
+    )
+    mergerequests.mark_merged(mr["id"], "abc123")
+    review = store.create_task(
+        f"Review-of-MR: {mr['id']}\nOrigin-task: {origin['id']}\n\nReview this MR.",
+        repo="sisyphus", agent="mr-reviewer",
+    )
+    sessions.clear()
+    token = sessions.mint(review["id"], "reviewer")
+    before = len(store.get_thread(origin["id"]))
+    _call(_client(), token, "request_changes", {"reason": "too late"})
+    assert len(store.get_thread(origin["id"])) == before
+
+
 def test_own_reviewer_verdict_leaves_a_settled_mr_alone(db_path):
     """A merged/closed MR's verdict is history — a late reviewer must not
     rewrite it."""

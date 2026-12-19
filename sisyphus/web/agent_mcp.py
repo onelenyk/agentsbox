@@ -348,15 +348,12 @@ def _wake_origin(origin_task_id: str) -> None:
         logger.warning("could not wake origin task %s after a verdict", origin_task_id, exc_info=True)
 
 
-def _record_verdict_on_own_mr(task_id: str, verdict: str) -> None:
-    """A task's own reviewer approves on the thread; the review-gated merge
-    reads mr.review_status. Only the Review-of-MR path (the marker branch of
-    _approve/_request_changes) ever called set_review_status, so an approved
-    change still showed `pending` and the gate refused the human's merge until
-    the verdict was recorded by hand. Record it on the task's open MR too."""
+def _record_verdict_on_own_mr(task_id: str, verdict: str) -> bool:
+    """A task's own reviewer approves on the thread; record it on the task's
+    open MR too. Returns whether the verdict was recorded."""
     mr = mergerequests.latest_for_task(task_id)
-    if mr and mr.get("status") == "open":
-        mergerequests.set_review_status(mr["id"], verdict)
+    return bool(mr and mr.get("status") == "open"
+                and mergerequests.set_review_status(mr["id"], verdict))
 
 
 def _approve(session, summary="", **_):
@@ -367,8 +364,9 @@ def _approve(session, summary="", **_):
         if task:
             marker = reviews.parse_review_marker(task["goal"])
             if marker:
-                mergerequests.set_review_status(marker["mr_id"], "approved")
-                if marker["origin_task"]:
+                recorded = mergerequests.set_review_status(
+                    marker["mr_id"], "approved", head=marker.get("head") or None)
+                if recorded and marker["origin_task"]:
                     store.post_message(
                         marker["origin_task"], author="system", kind="note",
                         text=(f"review verdict for {marker['mr_id']}: APPROVED — "
@@ -462,8 +460,9 @@ def _request_changes(session, reason="", **_):
         if task:
             marker = reviews.parse_review_marker(task["goal"])
             if marker:
-                mergerequests.set_review_status(marker["mr_id"], "changes_requested")
-                if marker["origin_task"]:
+                recorded = mergerequests.set_review_status(
+                    marker["mr_id"], "changes_requested", head=marker.get("head") or None)
+                if recorded and marker["origin_task"]:
                     store.post_message(
                         marker["origin_task"], author="system", kind="note",
                         text=(f"review verdict for {marker['mr_id']}: CHANGES REQUESTED — "
@@ -824,6 +823,21 @@ def _tools_for_agent(agent_name: str) -> list:
     ]
 
 
+def call_tool(session, name: str, args: Optional[dict] = None) -> dict:
+    """Run one agent tool with the same permission and error boundary as MCP."""
+    if name not in agents.agent_tools(session["role"]):
+        return {"error": f"tool {name!r} not permitted for agent {session['role']!r}"}
+    handler = TOOLS.get(name)
+    if not handler:
+        return {"error": f"unknown tool {name!r}"}
+    try:
+        return handler[2](session, **(args or {}))
+    except TypeError as exc:
+        return {"error": f"invalid arguments: {exc}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
 def _bearer(request: Request):
     auth = request.headers.get("authorization", "")
     return auth[7:].strip() if auth.lower().startswith("bearer ") else None
@@ -869,18 +883,7 @@ def _handle(req: dict, session):
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
     if method == "tools/call":
-        name = params.get("name", "")
-        args = params.get("arguments", {})
-        allowed = agents.agent_tools(session["role"])
-        if name not in allowed:
-            raw = {"error": f"tool {name!r} not permitted for agent {session['role']!r}"}
-        else:
-            try:
-                raw = TOOLS[name][2](session, **args)
-            except TypeError as exc:
-                raw = {"error": f"invalid arguments: {exc}"}
-            except Exception as exc:  # noqa: BLE001
-                raw = {"error": str(exc)}
+        raw = call_tool(session, params.get("name", ""), params.get("arguments", {}))
         import json
         return {"jsonrpc": "2.0", "id": req_id, "result": {
             "content": [{"type": "text", "text": json.dumps(raw)}],

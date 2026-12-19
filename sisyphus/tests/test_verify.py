@@ -81,6 +81,13 @@ class TestVerdicts:
         # Without a head, the summary simply does not claim one.
         assert "against head" not in verify.summarise(verify.run_check(_mr(repo)))
 
+    def test_failed_check_is_retried_once(self, repo, monkeypatch):
+        monkeypatch.setattr(
+            verify, "check_command",
+            lambda name: "test -f retry_marker && exit 0; touch retry_marker; exit 1")
+        res = verify.run_check(_mr(repo))
+        assert res["ran"] is True and res["ok"] is True
+
     def test_timeout_is_a_failure_not_a_pass(self, repo, monkeypatch):
         monkeypatch.setattr(verify, "check_command", lambda name: "sleep 30")
         res = verify.run_check(_mr(repo), timeout=1)

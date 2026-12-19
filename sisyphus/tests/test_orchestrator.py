@@ -90,36 +90,18 @@ class TestFullLifecycle:
 
 class TestHumanLoop:
     @pytest.mark.asyncio
-    async def test_ask_human_then_resume_after_answer(self, db_path):
+    async def test_ask_human_fails_fast_without_waiting(self, db_path):
         task = store.create_task("decide something risky")
         task_id = task["id"]
-
         decisions = _scripted([
             Decision(action="ask_human", question="Should I proceed?", why="needs approval"),
-            Decision(action="spawn_worker", role="explorer", instruction="go", why="human said yes"),
         ])
-
-        async def fake_spawn(tid, role, instruction, repo_name=None, **kw):
-            store.post_message(tid, role, kind="result", text="done")
-
         decision, bg = await handle_event(task_id, "created", decide_fn=decisions)
-        assert decision.action == "ask_human"
-        assert bg is None
-        assert store.get_task(task_id)["status"] == "waiting"
-        questions = [m for m in store.get_thread(task_id) if m["kind"] == "question"]
-        assert questions[-1]["text"] == "Should I proceed?"
-
-        # Human replies in the same thread — the web surface posts this message
-        # and calls emit(task_id, "human_replied"); we simulate both. The reply
-        # resumes the loop out of 'waiting'.
-        store.post_message(task_id, "human", kind="answer", text="yes, go ahead")
-
-        with patch("core.orchestrator.spawn_worker", side_effect=fake_spawn):
-            decision, bg = await handle_event(task_id, "human_replied", decide_fn=decisions)
-            if bg:
-                await bg
-        assert decision.action == "spawn_worker"
-        assert store.get_task(task_id)["status"] == "active"
+        assert decision.action == "ask_human" and bg is None
+        assert store.get_task(task_id)["status"] == "failed"
+        notes = [m["text"] for m in store.get_thread(task_id)
+                 if m["author"] == "orchestrator" and m["kind"] == "note"]
+        assert any("Should I proceed?" in t for t in notes)
 
 
 class TestTerminalAndMissing:
@@ -210,15 +192,15 @@ class TestGuards:
                 decision, bg = await handle_event(task["id"], "worker_finished", decide_fn=_keeps_retrying)
                 if bg is not None:
                     await bg
-                if store.get_task(task["id"])["status"] == "waiting":
+                if store.get_task(task["id"])["status"] in ("failed", "waiting"):
                     break
 
-        assert store.get_task(task["id"])["status"] == "waiting"
-        assert decision.action == "ask_human"
-        # never trips the (unrelated) pass budget to get there
+        assert store.get_task(task["id"])["status"] == "failed"
+        assert decision.action == "fail"
         assert counter["n"] <= orchestrator.MAX_CONSECUTIVE_WORKER_FAILURES + 1
-        questions = [m for m in store.get_thread(task["id"]) if m["kind"] == "question"]
-        assert "agent_no_result" in questions[-1]["text"] or "broken" in questions[-1]["text"]
+        notes = [m["text"] for m in store.get_thread(task["id"])
+                 if m["author"] == "orchestrator" and m["kind"] == "note"]
+        assert any("agent_no_result" in t or "broken" in t for t in notes)
 
     @pytest.mark.asyncio
     async def test_worker_failures_reset_by_a_success(self, db_path):
@@ -859,15 +841,14 @@ class TestNoStall:
         assert ev.task_id == task["id"] and ev.type == "continue"
 
     @pytest.mark.asyncio
-    async def test_park_on_error_moves_active_task_to_waiting(self, db_path):
+    async def test_pass_error_fails_active_task(self, db_path):
         task = store.create_task("boom", repo="sisyphus")
         store.set_status(task["id"], "active")
-
-        orchestrator._park_on_error(task["id"])
-
-        assert store.get_task(task["id"])["status"] == "waiting"
-        kinds = [m["kind"] for m in store.get_thread(task["id"])]
-        assert "question" in kinds  # resumable by a human reply
+        await orchestrator._fail_on_error(task["id"], RuntimeError("boom"))
+        assert store.get_task(task["id"])["status"] == "failed"
+        notes = [m["text"] for m in store.get_thread(task["id"])
+                 if m["author"] == "orchestrator"]
+        assert any("internal error" in t for t in notes)
 
 
 class TestTerminalCleanup:
@@ -972,16 +953,16 @@ class TestDecideViaAgent:
         assert d.action == "note" and d.why == "thinking"
 
     @pytest.mark.asyncio
-    async def test_decide_falls_back_to_ask_human_when_no_decision(self, db_path):
+    async def test_decide_fails_when_no_decision(self, db_path):
         from unittest.mock import AsyncMock
         from core.orchestrator import DECIDER_ATTEMPTS, _decide
         task = store.create_task("g", repo="sisyphus")
         mock = AsyncMock(return_value=None)
         with patch("core.worker.spawn_decider", mock):
             d = await _decide(task, "thread")
-        assert d.action == "ask_human"
+        assert d.action == "fail"
         assert mock.await_count == DECIDER_ATTEMPTS, \
-            "an empty decider run must be retried before parking the task"
+            "an empty decider run must be retried before failing the task"
 
     @pytest.mark.asyncio
     async def test_one_empty_run_is_retried_not_parked(self, db_path):
@@ -1280,8 +1261,8 @@ class TestNoResultEscalation:
     def runners(self, db_path):
         from core import model_classes
         from core.runners import add_runner
-        claude = add_runner("claude", "/bin/true", runner_type="claude-cli")
-        oc = add_runner("oc", "/bin/true", runner_type="opencode",
+        claude = add_runner("claude", "/bin/true", runner_type="omp", model="claude/haiku")
+        oc = add_runner("oc", "/bin/true", runner_type="omp",
                         model="opencode-go/deepseek-v4-flash")
         model_classes.set_options("worker", [
             {"runner_id": oc["id"], "model": "opencode-go/deepseek-v4-flash"},
@@ -1355,7 +1336,7 @@ class TestNoResultEscalation:
         but the ladder still says there is no alternative to switch to."""
         from core import agents
         from core.runners import add_runner
-        pinned = add_runner("pinned-runner", "/bin/true", runner_type="claude-cli")
+        pinned = add_runner("pinned-runner", "/bin/true", runner_type="omp", model="claude/haiku")
         agents.update_agent("engineer", runner_id=pinned["id"], model="claude-haiku-4-5")
         task = store.create_task("fix it")
         store.bump_no_result(task["id"], "engineer")
@@ -1373,10 +1354,9 @@ class TestNoResultEscalation:
         assert any("no alternative runner" in t for t in notes)
 
     @pytest.mark.asyncio
-    async def test_three_in_a_row_pauses_with_one_message_naming_failures(self, db_path):
-        """At 3 consecutive no-result endings the task parks as waiting with ONE
-        question to the human naming the count, kinds, seq numbers and each
-        failed run's last output — instead of re-rolling again."""
+    async def test_three_in_a_row_fails_with_one_message_naming_failures(self, db_path):
+        """At 3 consecutive no-result endings the task fails with ONE diagnostic
+        naming the count, kinds, seq numbers and each failed run's last output."""
         task = store.create_task("fix it")
         store.set_status(task["id"], "active")
         counter = {"n": 0}
@@ -1399,14 +1379,14 @@ class TestNoResultEscalation:
                 decision, bg = await handle_event(task["id"], "worker_finished", decide_fn=_retry)
                 if bg is not None:
                     await bg
-                if store.get_task(task["id"])["status"] == "waiting":
+                if store.get_task(task["id"])["status"] == "failed":
                     break
 
-        assert store.get_task(task["id"])["status"] == "waiting"
-        assert decision.action == "ask_human"
-        questions = [m for m in store.get_thread(task["id"]) if m["kind"] == "question"]
-        assert len(questions) == 1                     # ONE message to the human
-        q = questions[-1]["text"]
+        assert store.get_task(task["id"])["status"] == "failed"
+        assert decision.action == "fail"
+        notes = [m["text"] for m in store.get_thread(task["id"])
+                 if m["author"] == "orchestrator" and m["kind"] == "note"]
+        q = next(t for t in notes if "3 times in a row" in t)
         assert "3 times in a row" in q                 # the count
         assert "engineer" in q                         # the role
         assert "status=timeout" in q                   # the kind
